@@ -147,7 +147,8 @@ export function measureJoinedTextUnit(
     const hardEnd = hardJoinPrefixEnd(f);
     const explicitEnd = !preferWholeWord && f.explicitBreaks ? textBreakOffsetAt(f.explicitBreaks, 0) : undefined;
     let end = fixedCell ? f.text.length : hardEnd ?? explicitEnd ?? f.text.length;
-    if (!fixedCell && hardEnd === undefined && explicitEnd === undefined && hasCJKBreakOpportunity(f.text)) {
+    if (!fixedCell && hardEnd === undefined && explicitEnd === undefined
+      && !f.hangulWordWrap && hasCJKBreakOpportunity(f.text)) {
       // A CJK follower glues its leading non-starters, then resumes ordinary
       // inter-character breaks. The Latin leader never owns the whole CJK run.
       end = 0;

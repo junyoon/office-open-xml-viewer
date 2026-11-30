@@ -403,6 +403,7 @@ export function measureParagraph(
     paragraphRtl: context.baseRtl,
     autoSpaceDE: paragraph.autoSpaceDE,
     autoSpaceDN: paragraph.autoSpaceDN,
+    wordWrap: paragraph.wordWrap,
   });
   if (segments.length === 0) return measureMarkOnly(true);
   const pictureMarkerHeightPt = firstLinePictureMarkerHeightPt;
