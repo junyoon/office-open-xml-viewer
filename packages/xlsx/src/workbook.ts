@@ -1334,6 +1334,12 @@ export class XlsxWorkbook {
           kind: 'sheet', sheetIndex, sheetName: terminal.name, message: terminal.parseError,
         });
       }
+      const drawingMessages = new Set(terminal.shapeGroups?.flatMap(group =>
+        group.shapes.flatMap(shape => shape.fill?.fillType === 'unsupported' ? [shape.fill.message] : [])));
+      if (drawingMessages.size && !terminal.parseError) {
+        this._partFailureLog.add({ kind: 'sheet', sheetIndex, sheetName: terminal.name,
+          message: `Partial rendering: ${[...drawingMessages].join('; ')}` });
+      }
       // Both realms now retain the same model even if an optional font load
       // rejects; a later operation can still acquire the cached worksheet.
       await this.retainWorksheetOfficeFonts(terminal);

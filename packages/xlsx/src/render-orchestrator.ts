@@ -866,6 +866,7 @@ export async function prefetchImages(
         // fails we cannot vouch for that bitmap's liveness, and the renderer
         // skips only a missing/falsy source — it would draw a closed one.
         imageCache.delete(key);
+        throw new Error(`Image could not be displayed: ${ref.imagePath}`, { cause: error });
       }
   };
   await Promise.all([...refs.entries()].map(decodeRef));

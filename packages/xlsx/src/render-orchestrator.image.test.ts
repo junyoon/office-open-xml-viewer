@@ -1351,7 +1351,7 @@ describe('shared-cache consolidation (teardown ownership / no leak)', () => {
   it('an SVG vector original is owned by the shared SVG cache (dropSvgImageCache clears it)', async () => {
     // Route the picture through the SVG decoder: an svg mime with no separate
     // raster blip. getCachedSvgImageByPath decodes via <img>, which node lacks,
-    // so the decode rejects and prefetchImages swallows it — the point here is
+    // so the decode rejects with an actionable diagnostic. The point here is
     // that the SVG object-URL cache is keyed by `fetchImage` and released by
     // dropSvgImageCache, not by the lookup map.
     const fetchImage = vi.fn(async (path: string, mime: string) =>
@@ -1370,7 +1370,7 @@ describe('shared-cache consolidation (teardown ownership / no leak)', () => {
     ws.shapeGroups = [];
     const cache = new Map<string, CanvasImageSource | null>();
 
-    await expect(prefetchImages(ws, cache, fetchImage)).resolves.toBeUndefined();
+    await expect(prefetchImages(ws, cache, fetchImage)).rejects.toThrow(/Image could not be displayed/);
     // Releasing the SVG cache for this fetchImage must not throw (no leak of the
     // per-document object URLs).
     expect(() => dropSvgImageCache(fetchImage)).not.toThrow();
@@ -1723,7 +1723,7 @@ describe('render-pass lease: >cap prefetch never draws a closed bitmap', () => {
     // be deleted — its bitmap may be closed, and the renderer only skips a
     // missing/falsy source.
     fail = true;
-    await prefetchImages(ws, cache, fetchImage);
+    await expect(prefetchImages(ws, cache, fetchImage)).rejects.toThrow(/Image could not be displayed: xl\/media\/image1.png/);
     expect(cache.has('xl/media/image1.png')).toBe(false);
   });
 
