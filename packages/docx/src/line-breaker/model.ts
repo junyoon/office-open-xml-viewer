@@ -339,6 +339,8 @@ export interface LayoutTextSeg extends LayoutSegSource {
    *  not start a new line before a glued segment; it retracts the whole glued
    *  group instead, so a small-caps word never splits across lines. */
   joinPrev?: boolean;
+  /** This Hangul piece wraps as a word unless an emergency split is needed. */
+  hangulWordWrap?: true;
   /** Non-negotiable CT_R/noBreakHyphen seam. Unlike kinsoku/UAX glue, this
    * remains atomic even when either side otherwise exposes CJK/SEA breaks. */
   hardJoinPrev?: true;
@@ -911,6 +913,8 @@ export interface DocGridCtx {
  * document-level East Asian flag is used only for content-less paragraph-mark
  * metrics; content lines use ParagraphLayoutContext.hasEastAsianText. */
 export interface LineLayoutEnvironment {
+  /** An explicit w:wordWrap=off permits character breaks in Korean text. */
+  readonly wordWrap?: boolean;
   /** Dedicated ordinary main-body-root provenance, not a float/native capability. */
   readonly closingPairRootSource?: true;
   /** Resolved once from root provenance, paragraph direction and axes. */

@@ -1473,7 +1473,7 @@ function placeOrSplitText(context: BreakOpportunityIteratorContext, inputFrame: 
     addToLine(s, w, h, asc, desc);
     appendQueuedIdeographicSpaceSegment(s);
   } else if (
-    hasCJKBreakOpportunity(s.text) &&
+    !s.hangulWordWrap && hasCJKBreakOpportunity(s.text) &&
     s.seaBreaks === undefined &&
     s.hardJoinPrev !== true
   ) {
@@ -1484,7 +1484,7 @@ function placeOrSplitText(context: BreakOpportunityIteratorContext, inputFrame: 
     || (s.listLabel === undefined && breakerState.currentWidth < availW()
       && breakerState.currentLine.every(isListLabelItem))
     || breakerState.currentLine.every(isInklessLineItem) && overlongAnchorLineInScope(context, wForFit)) {
-    // `word-overlong-token-emergency-break`: for a single non-CJK token wider
+    // `word-overlong-token-emergency-break`: for a single unbreakable token wider
     // than a full line, fit the widest character prefix (at least one
     // character), draw it, and re-queue the remainder. Segments are already
     // space-delimited, so this cannot bypass an ordinary space opportunity.
@@ -1788,7 +1788,7 @@ function prepareAtomicTextFit(
     breakerState.currentLine.length > 0 &&
     (follower?.joinPrev || preferWholeWord && follower?.explicitBreakBefore) &&
     ((breakerState.queue.peek() as LayoutTextSeg | undefined)?.hardJoinPrev === true ||
-      !hasCJKBreakOpportunity(s.text)) &&
+      s.hangulWordWrap || !hasCJKBreakOpportunity(s.text)) &&
     // A SEA (Thai/Lao/Khmer) lead with usable word breaks is NOT atomic — the
     // run splits at a dictionary boundary (issue #797), mirroring the CJK gate.
     ((breakerState.queue.peek() as LayoutTextSeg | undefined)?.hardJoinPrev === true ||

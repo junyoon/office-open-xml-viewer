@@ -241,6 +241,11 @@ export function hasCJKBreakOpportunity(text: string): boolean {
 }
 
 
+/** A Hangul word in the ordinary space-delimited flow. */
+export function isHangulWord(text: string): boolean {
+  return /^\p{Script=Hangul}[\p{Script=Hangul}\p{Mark}]*[.,!?;:]?[ ]*$/u.test(text);
+}
+
 // ECMA-376 §17.15.1.18 / §17.18.7 distinguishes punctuation-only compression
 // from punctuation-plus-Japanese-kana compression. This is the reviewed
 // supported subset: full-width dividing punctuation and closing forms verified

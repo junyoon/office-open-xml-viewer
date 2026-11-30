@@ -74,7 +74,7 @@ type DocRun = DocParagraph['runs'][number];
 /** A `both`-justified paragraph whose runs are: a CJK run that fills the line
  *  start, a CJK run that must split to fill the rest, and a glued non-starter
  *  "。" in its own run (→ joinPrev). */
-function gluedPara(texts: string[]): BodyElement {
+function gluedPara(texts: string[], overrides: Partial<DocParagraph> = {}): BodyElement {
   const p: DocParagraph = {
     alignment: 'both',
     indentLeft: 0, indentRight: 0, indentFirst: 0,
@@ -82,6 +82,7 @@ function gluedPara(texts: string[]): BodyElement {
     runs: texts.map((t) => ({ type: 'text', ...textRun(t) }) as DocRun),
     defaultFontSize: FONT_PX, defaultFontFamily: 'NotInMetrics',
     widowControl: false,
+    ...overrides,
   };
   return { type: 'paragraph', ...p } as BodyElement;
 }
@@ -161,5 +162,40 @@ describe('CJK run + glued non-starter — fill the line instead of pushing the w
     }
     // And "。" is actually present (it was rendered, not dropped).
     expect(calls.map((c) => c.text).join('')).toContain('。');
+  });
+});
+
+async function koreanLines(texts: string[], wordWrap?: boolean): Promise<string[]> {
+  const calls = await render([gluedPara(texts, { alignment: 'left', wordWrap })], section());
+  const lines = new Map<number, typeof calls>();
+  for (const call of calls) {
+    const y = Math.round(call.y);
+    const line = lines.get(y) ?? [];
+    line.push(call);
+    lines.set(y, line);
+  }
+  return [...lines.entries()].sort(([a], [b]) => a - b).map(([, line]) =>
+    line.sort((a, b) => a.x - b.x).map(({ text }) => text).join('').trimEnd());
+}
+
+describe('Korean word wrapping', () => {
+  it.each([undefined, true])('moves the whole word with wordWrap=%s', async (wordWrap) => {
+    expect(await koreanLines(['가나다라마바 집중해야'], wordWrap))
+      .toEqual(['가나다라마바', '집중해야']);
+  });
+
+  it('keeps a word together across source run boundaries', async () => {
+    expect(await koreanLines(['가나다라마바 집', '중해야']))
+      .toEqual(['가나다라마바', '집중해야']);
+  });
+
+  it('permits character breaks when word wrapping is disabled', async () => {
+    expect(await koreanLines(['가나다라마바 집중해야'], false))
+      .toEqual(['가나다라마바 집중해', '야']);
+  });
+
+  it('emergency-breaks a word wider than the line', async () => {
+    expect(await koreanLines(['가나다라마바사아자차카타']))
+      .toEqual(['가나다라마바사아자차', '카타']);
   });
 });

@@ -65,6 +65,7 @@ import {
   splitDigitGroups,
   splitSmallCapsCase,
   splitTextForLayout,
+  isHangulWord,
 } from './text-runs.js';
 import {
   indexedFontMetrics,
@@ -1030,6 +1031,19 @@ export function finalizeBuiltSegments(
     const compatibleSourceBoundary = wordSourceRunSpaceContinuesSequence(prev.text, cur.text);
     if (!trailingSpaceFromSameRun && !compatibleSourceBoundary) continue;
     cur.joinPrev = true;
+  }
+
+  // Keep a space-delimited Hangul word together, including across runs.
+  if (environment.wordWrap !== false && environment.verticalCJK !== true
+    && !environment.characterGridActive) {
+    for (let i = 0; i < segs.length; i++) {
+      const cur = segs[i];
+      if (!('text' in cur) || cur.ruby || cur.tateChuYoko || !isHangulWord(cur.text)) continue;
+      cur.hangulWordWrap = true;
+      const prev = segs[i - 1];
+      if (prev && 'text' in prev && prev.hangulWordWrap && !/\s$/u.test(prev.text)
+        && !cur.explicitBreakBefore) cur.joinPrev = true;
+    }
   }
 
   // ── UAX #14 no-break pairs (LB14/LB23/LB23a/LB24/LB25/LB28/LB30) ──

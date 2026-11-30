@@ -1,3 +1,4 @@
+import { isHangulWord } from '../line-breaker/text-runs.js';
 import { layoutLimitScaleOf } from './runtime-state.js';
 import { closingPairScopeApplies } from '../line-breaker/closing-pair-advance.js';
 import { rubyCellOf } from '../line-breaker/ruby-cell.js';
@@ -750,7 +751,7 @@ function visitTextAtomWidths(
       const trimmedEnd = tokenStart + trimmed.length;
       tokenStart += token.length;
       if (!trimmed) continue;
-      if (!hasCJKBreakOpportunity(trimmed)) {
+      if (!hasCJKBreakOpportunity(trimmed) || (segment.hangulWordWrap && isHangulWord(trimmed))) {
         const ends: number[] = [];
         while (breakIndex < explicitBreaks.length && explicitBreaks[breakIndex] <= trimmedStart)
           breakIndex += 1;
@@ -856,6 +857,7 @@ export function measureParagraphIntrinsicWidths(
     paragraphRtl: context.baseRtl,
     autoSpaceDE: paragraph.autoSpaceDE,
     autoSpaceDN: paragraph.autoSpaceDN,
+    wordWrap: paragraph.wordWrap,
   });
   const segments = mergeCompatibleTextSegments(builtSegments, paragraphCharacterGrid(context));
   const glueWidthsPt = tabGlueWidthsPt(builtSegments, segments, context, measurer);
