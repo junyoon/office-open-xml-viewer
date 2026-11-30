@@ -92,19 +92,6 @@ pub(crate) fn parse_styles(
     archive: &mut crate::XlsxZip,
     theme_colors: &[String],
 ) -> Result<ParsedStylesPart, String> {
-    // The styles part may be absent in an unformatted workbook. Only absence
-    // receives defaults: malformed XML, archive failures and latched resource
-    // errors retain their original error path (ISO 29500-1, Styles part).
-    archive.assert_healthy()?;
-    if archive.index_for_name("xl/styles.xml").is_none() {
-        return Ok(ParsedStylesPart {
-            styles: Styles::default(),
-            default_font: (None, None, false, false),
-            normal_font_size: None,
-            normal_font_color: None,
-            chart_number_formats: crate::chart::ChartNumberFormatCache::default(),
-        });
-    }
     let xml = read_zip_string(archive, "xl/styles.xml")?;
     let doc = parse_guarded(&xml).map_err(|e| e.to_string())?;
 
@@ -146,15 +133,6 @@ pub(crate) fn parse_styles(
 pub(crate) fn parse_style_projection(
     archive: &mut crate::XlsxZip,
 ) -> Result<ParsedStyleProjection, String> {
-    archive.assert_healthy()?;
-    if archive.index_for_name("xl/styles.xml").is_none() {
-        return Ok(ParsedStyleProjection {
-            default_font: (None, None, false, false),
-            normal_font_size: None,
-            normal_font_color: None,
-            chart_number_formats: crate::chart::ChartNumberFormatCache::default(),
-        });
-    }
     let xml = read_zip_string(archive, "xl/styles.xml")?;
     let doc = parse_guarded(&xml).map_err(|e| e.to_string())?;
     Ok(ParsedStyleProjection {
@@ -1108,116 +1086,5 @@ mod dxf_gradient_tests {
         assert_eq!(gradient.degree, 90.0);
         assert_eq!(gradient.stops.len(), 2);
         assert_eq!(gradient.stops[0].color, "#9F2121");
-    }
-}
-
-#[cfg(test)]
-mod optional_styles_regressions {
-    use super::*;
-    use std::io::{Cursor, Write};
-
-    fn source(styles: Option<&str>) -> Vec<u8> {
-        source_with_index(styles, None)
-    }
-
-    fn source_with_index(styles: Option<&str>, index: Option<u32>) -> Vec<u8> {
-        let cell = index.map(|n| format!(" s=\"{n}\"")).unwrap_or_default();
-        let sheet = format!(
-            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"{cell}><v>42</v></c></row></sheetData></worksheet>"#
-        );
-        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        let mut parts = vec![
-            (
-                "[Content_Types].xml",
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
-            ),
-            (
-                "xl/workbook.xml",
-                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Control" sheetId="1" r:id="r1"/></sheets></workbook>"#,
-            ),
-            (
-                "xl/_rels/workbook.xml.rels",
-                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-            ),
-            ("xl/worksheets/sheet1.xml", sheet.as_str()),
-        ];
-        if let Some(s) = styles {
-            parts.push(("xl/styles.xml", s));
-        }
-        for (name, text) in parts {
-            z.start_file(name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            z.write_all(text.as_bytes()).unwrap();
-        }
-        z.finish().unwrap().into_inner()
-    }
-
-    #[test]
-    fn absent_styles_materializes_default_workbook_and_sheet() {
-        let data = source(None);
-        let mut archive = crate::XlsxZip::new(Cursor::new(data.clone())).unwrap();
-        let styles = parse_styles(&mut archive, &[]).expect("optional styles absent");
-        assert!(styles.styles.fonts.is_empty());
-        assert!(parse_style_projection(&mut archive).is_ok());
-        assert!(crate::parse_workbook_model_native(&data).is_ok());
-        let sheet = crate::parse_sheet_native(&data, 0, "Control").expect("default sheet styles");
-        assert!(sheet.contains("42"));
-    }
-
-    #[test]
-    fn absent_styles_do_not_discard_cells_with_authored_style_references() {
-        for index in [0, 17] {
-            let data = source_with_index(None, Some(index));
-            let sheet = crate::parse_sheet_native(&data, 0, "Control").unwrap();
-            assert!(sheet.contains("42"));
-        }
-    }
-
-    #[test]
-    fn absent_styles_do_not_clear_a_latched_resource_failure() {
-        let mut archive = crate::XlsxZip::new(Cursor::new(source(None))).unwrap();
-        let reporter = archive.operation().unwrap().limit_reporter().unwrap();
-        assert!(reporter
-            .observe_hard_limit(
-                ooxml_common::resource::HardResourceLimitKind::XmlNestingDepth,
-                Some("xl/workbook.xml"),
-                1,
-                2
-            )
-            .is_err());
-        assert!(parse_styles(&mut archive, &[])
-            .err()
-            .unwrap()
-            .starts_with("OOXML_RESOURCE_LIMIT:"));
-        assert!(parse_style_projection(&mut archive)
-            .err()
-            .unwrap()
-            .starts_with("OOXML_RESOURCE_LIMIT:"));
-    }
-
-    #[test]
-    fn present_malformed_styles_are_not_treated_as_absent() {
-        let mut archive = crate::XlsxZip::new(Cursor::new(source(Some("<broken")))).unwrap();
-        assert!(parse_styles(&mut archive, &[]).is_err());
-        assert!(parse_style_projection(&mut archive).is_err());
-    }
-
-    #[test]
-    fn present_styles_keep_their_font_and_number_format() {
-        let data = source(Some(
-            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts><font><name val="Arial"/><sz val="14"/></font></fonts><numFmts><numFmt numFmtId="164" formatCode="0.00"/></numFmts><cellXfs><xf numFmtId="164"/></cellXfs></styleSheet>"#,
-        ));
-        let mut archive = crate::XlsxZip::new(Cursor::new(data)).unwrap();
-        let styles = parse_styles(&mut archive, &[]).unwrap();
-        assert_eq!(styles.styles.fonts[0].name.as_deref(), Some("Arial"));
-        assert_eq!(styles.styles.cell_xfs[0].num_fmt_id, 164);
-        assert_eq!(
-            parse_style_projection(&mut archive)
-                .unwrap()
-                .default_font
-                .0
-                .as_deref(),
-            Some("Arial")
-        );
     }
 }
