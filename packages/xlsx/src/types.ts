@@ -12,7 +12,7 @@ import type {
 } from '@silurus/ooxml-core';
 
 export type ShapeFill = Exclude<Fill, { fillType: 'image' } | { fillType: 'none' }>
-  | ShapeHatchFill | ShapeImageFill;
+  | ShapeHatchFill | ShapeImageFill | { fillType: 'unsupported'; message: string };
 
 /** Parallel hatch lines over an optional background (an OpenDocument
  *  `draw:hatch`, ODF 1.3 Part 3 §16.42). Colours are `#RRGGBB`; `angle` is

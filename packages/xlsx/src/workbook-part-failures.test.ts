@@ -57,12 +57,12 @@ function makeWorkbook(respond: (message: Message) => Promise<Record<string, unkn
   return { workbook: instance as unknown as XlsxWorkbook, messages, bridge };
 }
 
-function pullResponse(message: Message, options: { degraded?: boolean; loseTerminalAck?: boolean } = {}) {
+function pullResponse(message: Message, options: { degraded?: boolean; loseTerminalAck?: boolean; partialDrawing?: boolean } = {}) {
   if ('type' in message) return { type: 'sheetSessionOpened', id: 'id' in message ? message.id : 0 };
   if (message.kind === 'pull') {
     const value = message.sequence === 0
       ? { kind: 'rows', rows: [] }
-      : { kind: 'finished', worksheet: { ...SHEET, ...(options.degraded ? { parseError: MESSAGE } : {}) } };
+      : { kind: 'finished', worksheet: { ...SHEET, ...(options.degraded ? { parseError: MESSAGE } : {}), ...(options.partialDrawing ? { shapeGroups: [{ shapes: [{ fill: { fillType: 'unsupported', message: 'Unresolved picture relationship' } }] }] } : {}) } };
     const payload = new TextEncoder().encode(JSON.stringify(value)).buffer;
     return { ...message, kind: 'chunk', byteLength: payload.byteLength, done: message.sequence === 1, payload };
   }
@@ -88,6 +88,14 @@ describe('XlsxWorkbook part failures (#1974)', () => {
     (workbook as unknown as { sheetCache: Map<number, Worksheet> }).sheetCache.clear();
     await workbook.getWorksheet(0);
     expect(workbook.partFailures).toEqual([failure]);
+  });
+
+  it('reports an unsupported drawing after admission while retaining readable cells', async () => {
+    const { workbook } = makeWorkbook(async message => pullResponse(message, { partialDrawing: true }));
+    const sheet = await workbook.getWorksheet(0);
+    expect(sheet.parseError).toBeUndefined();
+    expect(workbook.partFailures).toEqual([{ kind: 'sheet', sheetIndex: 0, sheetName: 'Budget',
+      message: 'Partial rendering: Unresolved picture relationship' }]);
   });
 
   it('records nothing when the terminal ACK fails', async () => {

@@ -457,6 +457,7 @@ impl RetainedBytes for DrawingAnchorTag {
 impl RetainedBytes for ShapeFill {
     fn heap_bytes(&self) -> u64 {
         match self {
+            Self::Unsupported { message } => message.heap_bytes(),
             Self::Solid { color } => 0u64.saturating_add(color.heap_bytes()),
             Self::Gradient {
                 stops,

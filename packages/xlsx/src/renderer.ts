@@ -4522,12 +4522,22 @@ export function renderViewport(
   }
 
   // ── Anchored DrawingML objects, in authored z-order ───────────
-  renderAnchoredDrawings(
-    ctx, worksheet, colAxis, rowAxis, opts.loadedImages, cs,
-    startRow, startCol, scrollOffsetX, scrollOffsetY,
-    scrollAreaX, scrollAreaY, scrollAreaW, scrollAreaH,
-    worksheet.rightToLeft === true, canvasW, opts.threeD, opts.regionMap, opts.chartEx, cjkFallback, regionalFormat
-  );
+  // Each pane has its own sheet origin and a disjoint clip, including
+  // objects that cross a frozen boundary (without double alpha composition).
+  const drawingPanes = [
+    [startRow, startCol, scrollOffsetX, scrollOffsetY, scrollAreaX, scrollAreaY, scrollAreaW, scrollAreaH],
+    [1, startCol, scrollOffsetX, 0, scrollAreaX, cellAreaY, scrollAreaW, frozenH],
+    [startRow, 1, 0, scrollOffsetY, cellAreaX, scrollAreaY, frozenW, scrollAreaH],
+    [1, 1, 0, 0, cellAreaX, cellAreaY, frozenW, frozenH],
+  ];
+  for (const [row, col, offsetX, offsetY, x, y, width, height] of drawingPanes) {
+    if (width <= 0 || height <= 0) continue;
+    renderAnchoredDrawings(
+      ctx, worksheet, colAxis, rowAxis, opts.loadedImages, cs,
+      row, col, offsetX, offsetY, x, y, width, height,
+      worksheet.rightToLeft === true, canvasW, opts.threeD, opts.regionMap, opts.chartEx, cjkFallback, regionalFormat
+    );
+  }
 
   // ── Anchored slicers (Office 2010+ pivot/table filter buttons) ──
   if (!chartSheet && worksheet.slicers && worksheet.slicers.length > 0) {
@@ -6086,7 +6096,7 @@ function resolveSpreadsheetShapeFill(
   loadedImages?: Map<string, CanvasImageSource | null>,
 ): ReturnType<typeof resolveFill> {
   // A hatch has no fill style: `fillShape` strokes its lines in the path.
-  if (shape.fill?.fillType === 'hatch') return null;
+  if (shape.fill?.fillType === 'hatch' || shape.fill?.fillType === 'unsupported') return null;
   if (shape.fill?.fillType === 'image') {
     return resolveImageShapeFill(ctx, shape.fill, width, height, cs, loadedImages);
   }

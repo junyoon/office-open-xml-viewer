@@ -544,6 +544,61 @@ pub(crate) fn parse_solid_fill(
     .map(|hex| format!("#{}", hex.to_uppercase()))
 }
 
+/// Ordinary DrawingML stretch fills share the existing clipped picture-fill
+/// painter with ODF. Complex crop/tile/effect fills need a richer projection;
+/// never reinterpret a directly authored picture as a theme solid fill.
+fn parse_xlsx_picture_fill(
+    fill: roxmltree::Node,
+    rid_urls: &HashMap<String, String>,
+) -> Option<ShapeFill> {
+    let blip = fill
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "blip")?;
+    let rid = blip_embed_rid(&blip)?;
+    let image_path = rid_urls.get(&rid)?.clone();
+    let stretch = fill
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "stretch")?;
+    let simple_rect = |n: roxmltree::Node| {
+        n.attributes()
+            .all(|a| a.value().parse::<f64>().ok() == Some(0.0))
+    };
+    if fill
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "srcRect")
+        .any(|n| !simple_rect(n))
+        || stretch
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "fillRect")
+            .any(|n| !simple_rect(n))
+    {
+        return None;
+    }
+    let blip = fill
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "blip")?;
+    if blip
+        .children()
+        .any(|n| n.is_element() && !matches!(n.tag_name().name(), "alphaModFix" | "extLst"))
+    {
+        return None;
+    }
+    if svg_blip_rid(blip).is_some() {
+        return None;
+    }
+    Some(ShapeFill::Image {
+        mime_type: mime_from_ext(&image_path).to_string(),
+        image_path,
+        layout: ShapeImageLayout::Stretch,
+        width: None,
+        height: None,
+        align: [0.0, 0.0],
+        offset: [0.0, 0.0],
+        shift: None,
+        alpha: ooxml_common::blip::parse_blip_alpha(fill),
+    })
+}
+
 fn parse_xlsx_drawingml_fill(
     fill: roxmltree::Node,
     resolver: &dyn ooxml_common::color::ThemeResolver,
@@ -596,7 +651,7 @@ fn xlsx_fill_fallback_color(fill: &ShapeFill) -> Option<String> {
         ShapeFill::Pattern { fg, .. } => Some(format!("#{}", fg.to_uppercase())),
         // Not produced by the SpreadsheetML parser (OpenDocument fills).
         ShapeFill::Hatch { color, .. } => Some(color.clone()),
-        ShapeFill::Image { .. } => None,
+        ShapeFill::Image { .. } | ShapeFill::Unsupported { .. } => None,
     }
 }
 
@@ -1401,6 +1456,12 @@ pub(crate) fn collect_shapes(
                     "solidFill" | "gradFill" | "pattFill" => {
                         has_direct_fill = true;
                         fill = parse_xlsx_drawingml_fill(c, &fill_resolver);
+                    }
+                    "blipFill" => {
+                        has_direct_fill = true;
+                        fill = Some(parse_xlsx_picture_fill(c, rid_urls).unwrap_or_else(|| ShapeFill::Unsupported {
+                            message: "DrawingML picture fill could not be displayed: missing image relationship or unsupported crop, tile, SVG, or effect. Open the original to inspect the shape.".into(),
+                        }));
                     }
                     "noFill" => {
                         has_direct_fill = true;
@@ -3176,6 +3237,15 @@ mod style_lnref_tests {
         style: &str,
         scheme: &ThemeFormatScheme,
     ) -> ShapeInfo {
+        shape_info_with_rels(sp_pr_inner, style, scheme, &HashMap::new())
+    }
+
+    fn shape_info_with_rels(
+        sp_pr_inner: &str,
+        style: &str,
+        scheme: &ThemeFormatScheme,
+        rels: &HashMap<String, String>,
+    ) -> ShapeInfo {
         let xml = format!(
             r#"<xdr:wsDr {NS}><xdr:twoCellAnchor>
               <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
@@ -3192,9 +3262,40 @@ mod style_lnref_tests {
               <xdr:clientData/>
             </xdr:twoCellAnchor></xdr:wsDr>"#
         );
-        let mut anchors = parse_shape_anchors(&xml, &theme(), scheme, &HashMap::new());
+        let mut anchors = parse_shape_anchors(&xml, &theme(), scheme, rels);
         assert_eq!(anchors.len(), 1, "one anchor expected");
         anchors.remove(0).shapes.remove(0)
+    }
+
+    #[test]
+    fn picture_fill_is_authored_even_without_a_relationship() {
+        let shape = shape_info_with_scheme(
+            r#"<a:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#,
+            r#"<xdr:style><a:fillRef idx="1"><a:schemeClr val="accent1"/></a:fillRef></xdr:style>"#,
+            &ThemeFormatScheme::default(),
+        );
+        assert!(
+            matches!(shape.fill, Some(ShapeFill::Unsupported { .. })),
+            "missing picture must be observable and must not become a theme fill"
+        );
+        assert!(shape.fill_color.is_none());
+    }
+
+    #[test]
+    fn plain_stretched_picture_fill_preserves_package_path_and_alpha() {
+        let xml = r#"<a:blipFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <a:blip r:embed="imageRef"><a:alphaModFix amt="50000"/><a:extLst><a:ext uri="metadata"/></a:extLst></a:blip>
+            <a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"#;
+        let rels = HashMap::from([("imageRef".into(), "xl/media/control.png".into())]);
+        let shape = shape_info_with_rels(xml, "", &ThemeFormatScheme::default(), &rels);
+        let fill = shape.fill.expect("DrawingML picture fill must be retained");
+        let json = serde_json::to_value(fill).unwrap();
+        assert_eq!(json["fillType"], "image");
+        assert_eq!(json["imagePath"], "xl/media/control.png");
+        assert_eq!(json["mimeType"], "image/png");
+        assert_eq!(json["layout"], "stretch");
+        assert_eq!(json["alpha"], 0.5);
     }
 
     /// §20.1.4.2.19 — with no explicit `<a:ln>`, the outline comes from the

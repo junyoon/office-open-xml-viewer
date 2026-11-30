@@ -998,6 +998,10 @@ pub enum ShapeStrokeFill {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "fillType", rename_all = "camelCase")]
 pub enum ShapeFill {
+    /// Authored content that cannot be painted must remain observable.
+    Unsupported {
+        message: String,
+    },
     Solid {
         color: String,
     },
