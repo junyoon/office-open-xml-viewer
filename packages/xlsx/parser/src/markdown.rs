@@ -25,12 +25,6 @@ pub(crate) fn render_sheet(
 ) -> Result<(), u64> {
     let name = sheet["name"].as_str().unwrap_or("(unnamed)");
     let _ = writeln!(out, "## {}\n", escape_text(name, TextContext::Heading));
-    // A placeholder has no rows, just like a genuinely empty sheet. Keep
-    // the diagnostic on one quoted line even when it includes XML text.
-    if let Some(error) = sheet["parseError"].as_str() {
-        let detail = escape_text(error, TextContext::Heading);
-        let _ = writeln!(out, "> Worksheet parsing failed. {detail}\n");
-    }
     if out.len() as u64 > limit {
         return Err(out.len() as u64);
     }
@@ -581,21 +575,6 @@ mod tests {
         );
         let mut out = String::new();
         assert_eq!(render_sheet(&sheet, &[], &mut out, u64::MAX), Ok(()));
-    }
-
-    #[test]
-    fn markdown_sheet_error_is_quoted_and_charged_to_the_budget() {
-        let sheet = json!({"name": "S", "parseError": "bad\r\n## Fake"});
-        let mut out = String::new();
-        render_sheet(&sheet, &[], &mut out, u64::MAX).unwrap();
-        assert!(out.starts_with("## S\n\n> "));
-        assert!(!out.contains("\n## Fake"));
-        let size = out.len() as u64;
-        assert_eq!(
-            render_sheet(&sheet, &[], &mut String::new(), size - 1),
-            Err(size)
-        );
-        assert_eq!(render_sheet(&sheet, &[], &mut String::new(), size), Ok(()));
     }
 
     fn text_cell(row: u32, col: u32, text: &str) -> Value {

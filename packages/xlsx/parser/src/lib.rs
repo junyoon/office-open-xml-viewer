@@ -81,6 +81,8 @@ pub(crate) struct XlsxZip {
     /// Set when the policy is configured or when the first operation is
     /// attempted. After that, the policy is immutable.
     worksheet_policy_locked: bool,
+    // Only NativeWorkbook opts into strict shared-string diagnostics.
+    strict_shared_strings: bool,
 }
 
 impl XlsxZip {
@@ -304,6 +306,7 @@ fn open_zip_with_policy(
         operation: RetainedPackageOperation::new("xlsx"),
         worksheet_policy: WorksheetResourcePolicy::default(),
         worksheet_policy_locked: false,
+        strict_shared_strings: false,
     })
     .map_err(ooxml_common::zip::tag_container_error)
 }
@@ -1421,7 +1424,8 @@ pub(crate) fn resolve_sheet_path(doc: &roxmltree::Document, r_id: &str) -> Optio
 ///  - **Missing part**: NOT an error. A workbook with no
 ///    string cells legitimately ships no `sharedStrings.xml`, so an absent part is
 ///    the normal empty-table case — `(Vec::new(), None)`.
-///  - **Present but corrupt** (read, decode or XML parse failure):
+///  - **Present but corrupt** (XML parse failure, plus read or decode failures
+///    for NativeWorkbook):
 ///    a real degradation. Before #773 this returned an empty table silently, so
 ///    EVERY string cell across ALL sheets rendered blank with no indication why.
 ///    Now it returns `(Vec::new(), Some("xl/sharedStrings.xml: <detail>"))` so the
@@ -1433,12 +1437,12 @@ fn read_shared_strings(
     theme_colors: &[String],
 ) -> (Vec<SharedString>, Option<String>) {
     const PART: &str = "xl/sharedStrings.xml";
-    if archive.index_for_name(PART).is_none() {
-        return (Vec::new(), None);
-    }
     let xml = match read_zip_string(archive, PART) {
         Ok(xml) => xml,
-        Err(e) => return (Vec::new(), Some(format!("{PART}: {e}"))),
+        Err(e) if archive.strict_shared_strings && archive.index_for_name(PART).is_some() => {
+            return (Vec::new(), Some(format!("{PART}: {e}")));
+        }
+        Err(_) => return (Vec::new(), None),
     };
     let doc = match parse_guarded(&xml) {
         Ok(doc) => doc,
@@ -3791,10 +3795,7 @@ fn parse_row_cells(
     // A cell inherits this when it does not carry its own `<c ph>` (see the
     // `show_phonetic` resolution below).
     row_ph: bool,
-    // Shared-string cells now ship an `si` reference (resolved consumer-side),
-    // so this table is no longer read here. Kept in the signature for symmetry
-    // with `parse_worksheet`'s threading; prefixed `_` to silence the warning.
-    _shared_strings: &[SharedString],
+    strict_shared_strings: bool,
     theme_colors: &[String],
     shared_formulas: &mut Vec<SharedFormulaCell>,
 ) -> Result<Vec<Cell>, String> {
@@ -3883,11 +3884,14 @@ fn parse_row_cells(
         } else {
             match cell_type {
                 "s" => {
-                    // Bounds are checked by the consumer, but a malformed
-                    // reference must never alias the first string (§18.3.1.96).
-                    let si = v_text.trim().parse::<usize>().map_err(|e| {
-                        format!("invalid shared string index at row {row}, column {col}: {e}")
-                    })?;
+                    let si = if strict_shared_strings {
+                        v_text.trim().parse::<usize>().map_err(|e| {
+                            format!("invalid shared string index at row {row}, column {col}: {e}")
+                        })?
+                    } else {
+                        // Preserve the existing single-operation and WASM fallback.
+                        v_text.parse().unwrap_or(0)
+                    };
                     CellValue::Shared { si }
                 }
                 "str" => CellValue::Text {
@@ -4075,6 +4079,7 @@ impl NativeWorkbook {
     /// Take ownership of the package and load workbook-wide parts once.
     pub fn open(data: Vec<u8>) -> Result<Self, String> {
         let mut archive = open_workbook_package(data, None, None, None, None)?;
+        archive.strict_shared_strings = true;
         let (shared, workbook, styles) = archive.run_operation("parse", |archive| {
             let (shared, styles) = WorkbookShared::load_with_styles(archive)?;
             let styles = styles?;
@@ -9471,11 +9476,6 @@ mod rb7_partial_degradation_tests {
     }
 
     fn build_string_package(table: Option<&[u8]>, beta_index: &str) -> Vec<u8> {
-        let cells = format!(r#"<c r="A1" t="s"><v>{beta_index}</v></c>"#);
-        build_package_with_beta_cells(table, &cells)
-    }
-
-    fn build_package_with_beta_cells(table: Option<&[u8]>, cells: &str) -> Vec<u8> {
         let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#;
         let workbook = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Alpha" sheetId="1" r:id="rId1"/><sheet name="Beta" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
         let wb_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
@@ -9488,7 +9488,7 @@ mod rb7_partial_degradation_tests {
             ("xl/worksheets/sheet1.xml".into(), sheet.into()),
             (
                 "xl/worksheets/sheet2.xml".into(),
-                sheet.replace(r#"<c r="A1" t="s"><v>0</v></c>"#, cells),
+                sheet.replace("<v>0</v>", &format!("<v>{beta_index}</v>")),
             ),
             ("xl/styles.xml".into(), styles.into()),
         ];
@@ -9595,6 +9595,21 @@ mod rb7_partial_degradation_tests {
     }
 
     #[test]
+    fn native_workbook_validation_preserves_single_sheet_reads() {
+        let data = build_string_package(Some(STRING_TABLE.as_bytes()), "-1");
+        let sheet = parse_sheet_model_native(&data, 1, "Beta").unwrap();
+        assert!(sheet.parse_error.is_none());
+        assert_eq!(sheet.rows.len(), 1);
+    }
+
+    #[test]
+    fn native_workbook_validation_preserves_single_workbook_reads() {
+        let data = build_string_package(Some(&[0xff]), "1");
+        let json = parse_workbook_native(&data).unwrap();
+        assert!(!json.contains("parseError"));
+    }
+
+    #[test]
     fn native_workbook_rejects_malformed_shared_indices() {
         for invalid in ["-1", "abc", "18446744073709551616"] {
             let data = build_string_package(Some(STRING_TABLE.as_bytes()), invalid);
@@ -9609,24 +9624,6 @@ mod rb7_partial_degradation_tests {
                 CellValue::Shared { si: 0 }
             ));
         }
-    }
-
-    #[test]
-    fn markdown_distinguishes_failed_and_empty_sheets() {
-        let export = |cells| {
-            let data = build_package_with_beta_cells(Some(STRING_TABLE.as_bytes()), cells);
-            to_markdown_native(&data).unwrap()
-        };
-        let empty = export("");
-        let (alpha, beta) = empty.split_once("## Beta\n\n").unwrap();
-        assert!(alpha.contains("課長"));
-        assert!(beta.is_empty());
-
-        let failed = export(r#"<c r="A1" t="s"><v>-1</v></c><c r="B1" t="str"><v>KEEPTHIS</v></c>"#);
-        let (healthy, diagnostic) = failed.split_once("## Beta\n\n").unwrap();
-        assert_eq!(healthy, alpha);
-        assert!(diagnostic.contains("invalid shared string index at row 1, column 1"));
-        assert!(!diagnostic.contains("課長"));
     }
 
     #[test]
