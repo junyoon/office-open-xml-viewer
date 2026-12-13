@@ -1146,6 +1146,11 @@ pub struct ShapeText {
     /// `<a:bodyPr@wrap>` — `square` (default = wrap to shape width),
     /// `none` (no wrap).
     pub wrap: String,
+    /// Explicit `<a:bodyPr>` overflow clipping for each text-box axis.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clip_text_horizontally: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clip_text_vertically: bool,
     /// `<a:bodyPr>` autofit child (ECMA-376 §21.1.2.1.1-.3): `sp`
     /// (`spAutoFit`), `norm` (`normAutofit`), or `none` (`noAutofit`/absent).
     /// Always emitted (default `none`), mirroring the pptx `TextBody.autoFit`.

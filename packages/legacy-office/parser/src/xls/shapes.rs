@@ -1452,6 +1452,8 @@ fn text(
     Ok(Some(xlsx_model::ShapeText {
         anchor: anchor.into(),
         wrap: wrap.into(),
+        clip_text_horizontally: false,
+        clip_text_vertically: false,
         auto_fit: if table.boolean(0xbf, 1) == Some(true) {
             "sp".into()
         } else {

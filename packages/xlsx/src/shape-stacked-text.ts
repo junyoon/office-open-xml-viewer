@@ -25,8 +25,8 @@ type Glyph = StackedGlyph<Style> & { cell: number; ascent: number; descent: numb
  * factor comes from PowerPoint observations; the face box always comes from
  * font tables (see core stacked-faces.ts). This is not an Excel fidelity claim.
  * Glyph metrics, vertical forms and shaping follow the available font.
- * Excel's PDF clips at the worksheet print region, not at each shape: keep
- * overflow for the caller's worksheet/viewport clip (no added body clip).
+ * The caller applies the viewport clip and an explicit body overflow clip.
+ * Stacked layout itself does not truncate columns.
  * OMML uses an atomic upright box from the existing equation renderer; its
  * height advances along the column and its width sizes the column (library
  * policy, not a claim about Office equation positioning).

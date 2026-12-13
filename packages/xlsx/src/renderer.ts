@@ -1,3 +1,4 @@
+import { clipCanvasHorizontally, clipCanvasVertically } from '@silurus/ooxml-core/internal/canvas-clip';
 import {
   wrapSpreadsheetCellParagraph, layoutSpreadsheetCellRichLines,
   type SpreadsheetCellRichSeg, type SpreadsheetCellRichLine,
@@ -5627,10 +5628,33 @@ export function drawShapeText(
   const rect = drawingMlTextRect(sw, sh, {
     lIns: txt.lIns, rIns: txt.rIns, tIns: txt.tIns, bIns: txt.bIns,
   }, cs / EMU_PER_PX);
+  if (rect.width <= 0 || rect.height <= 0) return;
+  if (!txt.clipTextHorizontally && !txt.clipTextVertically) {
+    drawShapeTextInRect(ctx, txt, rect, cs, cjkFallback);
+    return;
+  }
+
+  ctx.save();
+  try {
+    // Excel clips a no-wrap line at the shape edge. Insets still determine
+    // text placement and the width used to break wrapping lines.
+    if (txt.clipTextHorizontally) clipCanvasHorizontally(ctx, 0, sw);
+    if (txt.clipTextVertically) clipCanvasVertically(ctx, rect.top, rect.height);
+    drawShapeTextInRect(ctx, txt, rect, cs, cjkFallback);
+  } finally {
+    ctx.restore();
+  }
+}
+
+function drawShapeTextInRect(
+  ctx: CanvasRenderingContext2D,
+  txt: import('./types.js').ShapeText,
+  rect: ReturnType<typeof drawingMlTextRect>,
+  cs: number,
+  cjkFallback?: CjkLang,
+): void {
   const padLeft = rect.left;
   const innerW = rect.width;
-  const innerH = rect.height;
-  if (innerW <= 0 || innerH <= 0) return;
 
   // Font string + px size for a text run (math runs have no run-level font).
   const textFont = (run: ShapeTextRunPiece, fontScale = 1): { font: string; px: number } => {
@@ -5968,16 +5992,21 @@ export function drawShapeText(
     return Number.isFinite(offset) ? offset : 0;
   };
 
-  // Total text block height
-  const blockH = lines.reduce((s, l) => s + l.gapBefore + l.height, 0);
-
-  // Vertical anchor — ECMA-376 §20.1.7.2 <a:bodyPr anchor>.
-  // For 'ctr' we intentionally skip Math.max(0,...) so the block stays
-  // visually centered even when blockH exceeds innerH (text clips at edge).
-  const y0 = drawingMlBlockTop(txt.anchor, rect, blockH);
-
-  let lineTop = y0;
+  // Excel's clip mode lays out the lines normally, then keeps the prefix
+  // that fits before applying the vertical anchor. Centering the full block
+  // first would paint fragments of lines the host suppresses.
+  let visibleLineCount = 0;
+  let blockH = 0;
   for (const line of lines) {
+    const nextHeight = blockH + line.gapBefore + line.height;
+    if (txt.clipTextVertically && visibleLineCount > 0 && nextHeight > rect.height) break;
+    blockH = nextHeight;
+    visibleLineCount++;
+  }
+
+  let lineTop = drawingMlBlockTop(txt.anchor, rect, blockH);
+  for (let i = 0; i < visibleLineCount; i++) {
+    const line = lines[i];
     lineTop += line.gapBefore;
     const totalW = line.segs.reduce((s, seg) => s + seg.w, 0);
     // Per-line region: the left edge is padLeft + the paragraph's left inset

@@ -1348,6 +1348,8 @@ fn shape_text(
         } else {
             "square".into()
         },
+        clip_text_horizontally: false,
+        clip_text_vertically: false,
         auto_fit: "none".into(),
         font_scale: None,
         ln_spc_reduction: None,

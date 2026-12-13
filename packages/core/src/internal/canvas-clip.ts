@@ -7,17 +7,33 @@
 export function clipCanvasHorizontally(
   ctx: CanvasRenderingContext2D, left: number, width: number,
 ): void {
+  clipCanvasAxis(ctx, left, width, false);
+}
+
+/** Clip a local y interval, preserving horizontal overflow. */
+export function clipCanvasVertically(
+  ctx: CanvasRenderingContext2D, top: number, height: number,
+): void {
+  clipCanvasAxis(ctx, top, height, true);
+}
+
+function clipCanvasAxis(
+  ctx: CanvasRenderingContext2D, start: number, extent: number, vertical: boolean,
+): void {
   const m = typeof ctx.getTransform === 'function' ? ctx.getTransform()
     : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
-  if (![left, width, left + width, ctx.canvas.width, ctx.canvas.height,
+  if (![start, extent, start + extent, ctx.canvas.width, ctx.canvas.height,
     m.a, m.b, m.c, m.d, m.e, m.f].every(Number.isFinite)) return;
+  // Swap the local axes for a vertical clip so localY always means the
+  // unrestricted direction in the calculation below.
+  const [ma, mb, mc, md] = vertical ? [m.c, m.d, m.a, m.b] : [m.a, m.b, m.c, m.d];
   // Normalize each matrix row before inversion. Direct a*d - b*c can
   // overflow/underflow for an otherwise invertible, representable viewport.
-  const xScale = Math.max(Math.abs(m.a), Math.abs(m.c));
-  const yScale = Math.max(Math.abs(m.b), Math.abs(m.d));
+  const xScale = Math.max(Math.abs(ma), Math.abs(mc));
+  const yScale = Math.max(Math.abs(mb), Math.abs(md));
   if (xScale === 0 || yScale === 0) return;
-  const a = m.a / xScale, c = m.c / xScale;
-  const b = m.b / yScale, d = m.d / yScale;
+  const a = ma / xScale, c = mc / xScale;
+  const b = mb / yScale, d = md / yScale;
   const det = a * d - b * c;
   if (det === 0) return;
   let top = Infinity;
@@ -32,6 +48,7 @@ export function clipCanvasHorizontally(
   const height = bottom - top;
   if (!Number.isFinite(height)) return;
   ctx.beginPath();
-  ctx.rect(left, top, width, height);
+  if (vertical) ctx.rect(top, start, height, extent);
+  else ctx.rect(start, top, extent, height);
   ctx.clip();
 }

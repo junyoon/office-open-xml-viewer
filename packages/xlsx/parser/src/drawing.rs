@@ -1053,6 +1053,11 @@ pub(crate) fn parse_tx_body(
             .and_then(|bp| bp.attribute(name))
             .is_some_and(|v| v == "1" || v == "true")
     };
+    let clips = |axis| {
+        body_pr
+            .and_then(|bp| bp.attribute(axis))
+            .is_some_and(|value| value.trim_matches([' ', '\t', '\n', '\r']) == "clip")
+    };
     let anchor_ctr = body_bool("anchorCtr");
     let spc_first_last_para = body_bool("spcFirstLastPara");
     let vert = body.vert;
@@ -1268,6 +1273,8 @@ pub(crate) fn parse_tx_body(
             spc_first_last_para,
             anchor,
             wrap,
+            clip_text_horizontally: clips("horzOverflow"),
+            clip_text_vertically: clips("vertOverflow"),
             auto_fit,
             font_scale,
             ln_spc_reduction,
@@ -2896,6 +2903,33 @@ mod math_tests {
             vt.get("lnSpcReduction").is_none(),
             "lnSpcReduction omitted when unset"
         );
+    }
+
+    #[test]
+    fn shape_text_preserves_explicit_clip_on_each_axis() {
+        for (attrs, horizontal, vertical) in [
+            (r#"horzOverflow="clip" vertOverflow="clip""#, true, true),
+            (r#"horzOverflow="clip" vertOverflow="overflow""#, true, false),
+            (r#"vertOverflow="clip""#, false, true),
+            ("", false, false),
+        ] {
+            let xml = format!(
+                r#"<xdr:txBody {NS}><a:bodyPr wrap="square" {attrs}/>
+                <a:p><a:r><a:t>Sample header</a:t></a:r></a:p></xdr:txBody>"#
+            );
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let shape = parse_tx_body(&doc.root_element(), &[]).unwrap();
+            let value = serde_json::to_value(shape).unwrap();
+            assert_eq!(value["wrap"], "square");
+            assert_eq!(
+                value.get("clipTextHorizontally").and_then(|v| v.as_bool()),
+                horizontal.then_some(true)
+            );
+            assert_eq!(
+                value.get("clipTextVertically").and_then(|v| v.as_bool()),
+                vertical.then_some(true)
+            );
+        }
     }
 
     #[test]

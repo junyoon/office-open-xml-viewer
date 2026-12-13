@@ -626,6 +626,8 @@ retained_struct!(ShapeText {
     spc_first_last_para,
     anchor,
     wrap,
+    clip_text_horizontally,
+    clip_text_vertically,
     auto_fit,
     font_scale,
     ln_spc_reduction,
