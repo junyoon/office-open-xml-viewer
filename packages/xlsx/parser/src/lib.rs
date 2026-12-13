@@ -9471,6 +9471,11 @@ mod rb7_partial_degradation_tests {
     }
 
     fn build_string_package(table: Option<&[u8]>, beta_index: &str) -> Vec<u8> {
+        let cells = format!(r#"<c r="A1" t="s"><v>{beta_index}</v></c>"#);
+        build_package_with_beta_cells(table, &cells)
+    }
+
+    fn build_package_with_beta_cells(table: Option<&[u8]>, cells: &str) -> Vec<u8> {
         let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#;
         let workbook = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Alpha" sheetId="1" r:id="rId1"/><sheet name="Beta" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
         let wb_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
@@ -9483,7 +9488,7 @@ mod rb7_partial_degradation_tests {
             ("xl/worksheets/sheet1.xml".into(), sheet.into()),
             (
                 "xl/worksheets/sheet2.xml".into(),
-                sheet.replace("<v>0</v>", &format!("<v>{beta_index}</v>")),
+                sheet.replace(r#"<c r="A1" t="s"><v>0</v></c>"#, cells),
             ),
             ("xl/styles.xml".into(), styles.into()),
         ];
@@ -9604,6 +9609,24 @@ mod rb7_partial_degradation_tests {
                 CellValue::Shared { si: 0 }
             ));
         }
+    }
+
+    #[test]
+    fn markdown_distinguishes_failed_and_empty_sheets() {
+        let export = |cells| {
+            let data = build_package_with_beta_cells(Some(STRING_TABLE.as_bytes()), cells);
+            to_markdown_native(&data).unwrap()
+        };
+        let empty = export("");
+        let (alpha, beta) = empty.split_once("## Beta\n\n").unwrap();
+        assert!(alpha.contains("課長"));
+        assert!(beta.is_empty());
+
+        let failed = export(r#"<c r="A1" t="s"><v>-1</v></c><c r="B1" t="str"><v>KEEPTHIS</v></c>"#);
+        let (healthy, diagnostic) = failed.split_once("## Beta\n\n").unwrap();
+        assert_eq!(healthy, alpha);
+        assert!(diagnostic.contains("invalid shared string index at row 1, column 1"));
+        assert!(!diagnostic.contains("課長"));
     }
 
     #[test]
