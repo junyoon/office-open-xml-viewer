@@ -97,7 +97,7 @@ impl WorksheetCursor {
     ) -> Result<Self, String> {
         let entry = archive.active_operation()?.open_entry(part)?;
         let reporter = entry.limit_reporter()?;
-        let projector = WorksheetRowProjector::from_owned_reader(
+        let mut projector = WorksheetRowProjector::from_owned_reader(
             Box::new(entry),
             part.to_string(),
             reporter,
@@ -105,6 +105,7 @@ impl WorksheetCursor {
             theme_colors,
             Some(shared_formulas),
         );
+        projector.set_strict_shared_strings(archive.strict_shared_strings);
         Ok(Self {
             projector: Some(projector),
             pending_row: None,

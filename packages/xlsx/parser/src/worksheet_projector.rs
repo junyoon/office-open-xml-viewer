@@ -455,7 +455,7 @@ fn append_wrapped_row(
 fn flush_streamed_rows(
     pending: &mut Vec<PendingStreamedRow>,
     prev_row_idx: &mut u32,
-    shared_strings: &[SharedString],
+    strict_shared_strings: bool,
     theme_colors: &[String],
 ) -> Result<Vec<ProjectedWorksheetRow>, String> {
     if pending.is_empty() {
@@ -493,7 +493,7 @@ fn flush_streamed_rows(
         let row = parse_row_node(
             &row_node,
             prev_row_idx,
-            shared_strings,
+            strict_shared_strings,
             theme_colors,
             &mut shared_formulas,
         )?;
@@ -513,7 +513,7 @@ fn flush_streamed_rows(
 fn parse_row_node(
     node: &roxmltree::Node<'_, '_>,
     prev_row_idx: &mut u32,
-    shared_strings: &[SharedString],
+    strict_shared_strings: bool,
     theme_colors: &[String],
     shared_formulas: &mut Vec<SharedFormulaCell>,
 ) -> Result<Row, String> {
@@ -545,7 +545,7 @@ fn parse_row_node(
         node,
         row_idx,
         row_ph,
-        shared_strings,
+        strict_shared_strings,
         theme_colors,
         shared_formulas,
     )?;
@@ -887,6 +887,7 @@ fn validate_streamed_host_element(
 
 #[derive(Default)]
 struct StreamedRowBatch {
+    strict_shared_strings: bool,
     pending: Vec<PendingStreamedRow>,
     pending_bytes: usize,
     max_row_arena_bytes: usize,
@@ -930,14 +931,14 @@ impl StreamedRowBatch {
 
     fn dispatch(
         &mut self,
-        shared_strings: &[SharedString],
+        _shared_strings: &[SharedString],
         theme_colors: &[String],
         ready_rows: &mut VecDeque<ProjectedWorksheetRow>,
     ) -> Result<(), WorksheetProjectorError> {
         for row in flush_streamed_rows(
             &mut self.pending,
             &mut self.previous_index,
-            shared_strings,
+            self.strict_shared_strings,
             theme_colors,
         )? {
             self.geometry.record(row.row.index, row.row.height);
@@ -1052,6 +1053,10 @@ where
     S: AsRef<[SharedString]>,
     T: AsRef<[String]>,
 {
+    pub(super) fn set_strict_shared_strings(&mut self, strict: bool) {
+        self.row_batch.strict_shared_strings = strict;
+    }
+
     #[cfg(test)]
     fn new(source: R, shared_strings: S, theme_colors: T) -> Self {
         Self::with_limits(
@@ -1953,7 +1958,7 @@ mod worksheet_streaming_tests {
 
     fn dom_rows(
         xml: &str,
-        shared_strings: &[SharedString],
+        _shared_strings: &[SharedString],
         theme_colors: &[String],
     ) -> (Vec<Row>, AuthoredRowGeometry) {
         let doc = parse_guarded(xml).expect("legacy full worksheet DOM parses");
@@ -1970,7 +1975,7 @@ mod worksheet_streaming_tests {
                 let row = parse_row_node(
                     &node,
                     &mut previous_row,
-                    shared_strings,
+                    false,
                     theme_colors,
                     &mut Vec::new(),
                 )
