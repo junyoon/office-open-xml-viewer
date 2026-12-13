@@ -1012,9 +1012,15 @@ fn parse_xlsx_inner_with(
     shared: &WorkbookShared,
     styles: Result<Styles, String>,
 ) -> Result<ParsedWorkbook, String> {
-    let theme_colors = shared.theme_colors.as_ref();
-    let styles = styles?;
+    Ok(ParsedWorkbook {
+        styles: styles?,
+        workbook: workbook_metadata(archive, shared),
+        shared_strings: shared.shared_strings.as_ref().to_vec(),
+    })
+}
 
+fn workbook_metadata(archive: &mut XlsxZip, shared: &WorkbookShared) -> Workbook {
+    let theme_colors = shared.theme_colors.as_ref();
     // Surface each sheet's tab color (`<sheetPr><tabColor>`) on the workbook
     // sheet list so the viewer can paint every tab up front. `<sheetPr>` is the
     // first child of `<worksheet>` (ECMA-376 §18.3.1.99 element order), so a
@@ -1033,18 +1039,14 @@ fn parse_xlsx_inner_with(
         }
     }
 
-    Ok(ParsedWorkbook {
-        workbook: Workbook {
-            sheets,
-            date1904: shared.date1904,
-            // #773: a corrupt-but-present `xl/sharedStrings.xml` surfaces here as a
-            // workbook-level, part-tagged error so the blanked string cells across
-            // all sheets are visible rather than silent. Every sheet still opens.
-            parse_error: shared.shared_strings_error.clone(),
-        },
-        styles,
-        shared_strings: shared.shared_strings.as_ref().to_vec(),
-    })
+    Workbook {
+        sheets,
+        date1904: shared.date1904,
+        // #773: a corrupt-but-present `xl/sharedStrings.xml` surfaces here as a
+        // workbook-level, part-tagged error so the blanked string cells across
+        // all sheets are visible rather than silent. Every sheet still opens.
+        parse_error: shared.shared_strings_error.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -4059,6 +4061,67 @@ pub(crate) fn resolve_implicit_ordinal(
 //  Native (non-WASM) API
 // ===========================
 
+/// Native reader for one XLSX package. Worksheet shared-string indices refer
+/// to this reader's table (ECMA-376 §18.4.8). Keep the reader alive while
+/// resolving them. Check both workbook and worksheet parse_error for partial
+/// results, as with the single-operation native APIs.
+pub struct NativeWorkbook {
+    archive: XlsxZip,
+    shared: WorkbookShared,
+    workbook: Workbook,
+    styles: Styles,
+}
+
+impl NativeWorkbook {
+    /// Take ownership of the package and load workbook-wide parts once.
+    pub fn open(data: Vec<u8>) -> Result<Self, String> {
+        let mut archive = open_workbook_package(data, None, None, None, None)?;
+        let (shared, workbook, styles) = archive.run_operation("parse", |archive| {
+            let (shared, styles) = WorkbookShared::load_with_styles(archive)?;
+            let styles = styles?;
+            let workbook = workbook_metadata(archive, &shared);
+            Ok((shared, workbook, styles))
+        })?;
+        Ok(Self {
+            archive,
+            shared,
+            workbook,
+            styles,
+        })
+    }
+
+    pub fn workbook(&self) -> &Workbook {
+        &self.workbook
+    }
+
+    pub fn styles(&self) -> &Styles {
+        &self.styles
+    }
+
+    pub fn shared_strings(&self) -> &[SharedString] {
+        &self.shared.shared_strings
+    }
+
+    /// An invalid index must remain distinguishable from a valid empty string.
+    pub fn shared_string(&self, index: usize) -> Result<&SharedString, String> {
+        self.shared_strings()
+            .get(index)
+            .ok_or_else(|| format!("shared string index {index} out of range"))
+    }
+
+    /// Parse a zero-based sheet using the name and shared parts from this package.
+    pub fn parse_sheet(&mut self, index: u32) -> Result<Worksheet, String> {
+        let shared = &self.shared;
+        let meta = shared
+            .sheets
+            .get(index as usize)
+            .ok_or_else(|| format!("sheet index {index} out of range"))?;
+        self.archive.run_operation("parse-sheet", |archive| {
+            bounded_sheet_model(archive, shared, index, &meta.name)
+        })
+    }
+}
+
 /// Returns workbook overview (sheet names and metadata) as JSON.
 /// Native equivalent of `parse_xlsx` for use from the MCP server.
 pub fn parse_workbook_native(data: &[u8]) -> Result<String, String> {
@@ -5119,10 +5182,19 @@ fn parse_sheet_model_native_in(
 ) -> Result<xlsx_model::Worksheet, String> {
     archive.run_operation("parse-sheet", |archive| {
         let shared = WorkbookShared::load(archive)?;
-        let (worksheet, part) = parse_sheet_model_with(archive, &shared, sheet_index, name)?;
-        serialize_worksheet_bounded(archive, &part, &worksheet)?;
-        Ok(worksheet)
+        bounded_sheet_model(archive, &shared, sheet_index, name)
     })
+}
+
+fn bounded_sheet_model(
+    archive: &mut XlsxZip,
+    shared: &WorkbookShared,
+    sheet_index: u32,
+    name: &str,
+) -> Result<Worksheet, String> {
+    let (worksheet, part) = parse_sheet_model_with(archive, shared, sheet_index, name)?;
+    serialize_worksheet_bounded(archive, &part, &worksheet)?;
+    Ok(worksheet)
 }
 
 #[cfg(test)]
@@ -9464,6 +9536,38 @@ mod rb7_partial_degradation_tests {
             w.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn native_workbook_resolves_shared_text_across_sheet_reads() {
+        let data = build_phonetic_workbook();
+        let mut book = NativeWorkbook::open(data.clone()).unwrap();
+        assert_eq!(book.workbook().sheets[0].name, "Alpha");
+        assert_eq!(book.shared_strings()[0].phonetic_runs.len(), 2);
+        assert!(book.parse_sheet(1).is_err());
+        for _ in 0..2 {
+            let sheet = book.parse_sheet(0).unwrap();
+            for cell in &sheet.rows[0].cells[..2] {
+                let CellValue::Shared { si } = cell.value else {
+                    panic!("expected a shared string")
+                };
+                assert_eq!(book.shared_string(si).unwrap().text, "課長");
+            }
+        }
+        assert!(book.shared_string(usize::MAX).is_err());
+        assert!(!parse_workbook_native(&data)
+            .unwrap()
+            .contains("sharedStrings"));
+    }
+
+    #[test]
+    fn native_workbook_preserves_missing_and_corrupt_string_diagnostics() {
+        let absent = NativeWorkbook::open(build_workbook_with_shared_strings(None)).unwrap();
+        assert!(absent.workbook().parse_error.is_none());
+        assert!(absent.shared_string(0).is_err());
+        let broken =
+            NativeWorkbook::open(build_workbook_with_shared_strings(Some("<sst>"))).unwrap();
+        assert!(broken.workbook().parse_error.is_some());
     }
 
     /// End-to-end (real zip → JSON): a `<si>` with `<rPh>`/`<phoneticPr>` surfaces
