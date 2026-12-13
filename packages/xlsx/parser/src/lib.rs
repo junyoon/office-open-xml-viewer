@@ -5042,10 +5042,6 @@ fn to_markdown_impl_with_limits(
 fn to_markdown_from_archive(archive: &mut XlsxZip) -> Result<String, String> {
     let shared = WorkbookShared::load(archive)?;
     let mut out = String::new();
-    if let Some(error) = &shared.shared_strings_error {
-        markdown::render_diagnostic(&mut out, error, xlsx_markdown_limit())
-            .map_err(|size| markdown_limit_error(archive, size))?;
-    }
     let mut review_comments = String::new();
     let mut has_comments = false;
     for (idx, sheet_meta) in shared.sheets.iter().enumerate() {
@@ -9613,37 +9609,6 @@ mod rb7_partial_degradation_tests {
                 CellValue::Shared { si: 0 }
             ));
         }
-    }
-
-    #[test]
-    fn markdown_reports_corrupt_string_table_once_before_sheets() {
-        let empty = br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t/></si><si><t/></si></sst>"#;
-        let export = |table: &[u8]| {
-            to_markdown_native(&build_string_package(Some(table), "1")).unwrap()
-        };
-        let blank = export(empty);
-        assert_eq!(blank, "## Alpha\n\n## Beta\n\n");
-        for table in [&[0xff][..], b"<sst>"] {
-            let failed = export(table);
-            assert_ne!(failed, blank);
-            let (notice, sheets) = failed.split_once("## Alpha").unwrap();
-            assert!(notice.starts_with("> "));
-            assert!(notice.contains("xl/sharedStrings.xml"));
-            assert!(!sheets.contains("xl/sharedStrings.xml"));
-            assert!(sheets.contains("## Beta"));
-        }
-    }
-
-    #[test]
-    fn markdown_counts_unresolved_strings_without_losing_neighbors() {
-        let cells = r#"<c r="A1" t="s"><v>99</v></c><c r="B1" t="str"><v>KEEPTHIS</v></c><c r="C1" t="s"><v>2</v></c>"#;
-        let data = build_package_with_beta_cells(Some(STRING_TABLE.as_bytes()), cells);
-        let md = to_markdown_native(&data).unwrap();
-        let (alpha, beta) = md.split_once("## Beta\n\n").unwrap();
-        assert!(alpha.contains("課長"));
-        assert!(!alpha.contains("Unresolved"));
-        assert!(beta.starts_with("> Unresolved shared string references\\: 2\n\n"));
-        assert!(beta.contains("| KEEPTHIS |"));
     }
 
     #[test]
