@@ -1956,20 +1956,42 @@ fn load_notes_slide(
 fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     use ooxml_common::ns::is_a_ns;
 
+    // ECMA-376 Part 3 §9.3 substitutes only the selected branch at the
+    // wrapper's position. Keep ordinary children opaque at every level.
+    fn children<'a, 'input>(
+        parent: roxmltree::Node<'a, 'input>,
+    ) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
+        let mut current = parent.children();
+        let mut pending = Vec::new();
+        std::iter::from_fn(move || loop {
+            let Some(node) = current.next() else {
+                current = pending.pop()?;
+                continue;
+            };
+            if !node.has_tag_name((ooxml_common::bounded_xml::MCE_NS, "AlternateContent")) {
+                return Some(node);
+            }
+            if let Some(branch) = ooxml_common::mce::select_alternate_content(
+                node,
+                &crate::shape::pptx_understands_ns,
+            ) {
+                pending.push(std::mem::replace(&mut current, branch.children()));
+            }
+        })
+    }
+
     fn p_child<'a, 'input>(
         parent: roxmltree::Node<'a, 'input>,
         name: &str,
     ) -> Option<roxmltree::Node<'a, 'input>> {
-        parent
-            .children()
-            .find(|n| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
+        children(parent).find(|n| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
     }
 
     if !root.has_tag_name("notes") || !is_p_ns(root.tag_name().namespace()) {
         return None;
     }
     let tree = p_child(p_child(root, "cSld")?, "spTree")?;
-    let shape = tree.children().find(|n| {
+    let shape = children(tree).find(|n| {
         n.has_tag_name("sp")
             && is_p_ns(n.tag_name().namespace())
             && p_child(*n, "nvSpPr")
@@ -1981,8 +2003,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     let body = p_child(shape, "txBody")?;
     let drawing = |n: &roxmltree::Node<'_, '_>| n.is_element() && is_a_ns(n.tag_name().namespace());
     let mut buf = String::new();
-    for (i, paragraph) in body
-        .children()
+    for (i, paragraph) in children(body)
         .filter(drawing)
         .filter(|n| n.has_tag_name("p"))
         .enumerate()
@@ -1990,11 +2011,11 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         if i > 0 {
             buf.push('\n');
         }
-        for run in paragraph.children().filter(drawing) {
+        for run in children(paragraph).filter(drawing) {
             match run.tag_name().name() {
                 "br" => buf.push('\n'),
                 "r" | "fld" => {
-                    if let Some(t) = run.children().filter(drawing).find(|n| n.has_tag_name("t")) {
+                    if let Some(t) = children(run).filter(drawing).find(|n| n.has_tag_name("t")) {
                         buf.push_str(t.text().unwrap_or_default());
                     }
                 }
@@ -13242,6 +13263,41 @@ mod tests {
             presentation.slides[0].elements[0],
             SlideElement::Shape(_)
         ));
+    }
+
+    #[test]
+    fn speaker_notes_select_compatibility_branches_in_order() {
+        let xml = r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:x="urn:unknown">
+          <p:cSld><p:spTree><p:sp>
+            <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody>
+              <a:p><a:r><a:t>Before </a:t></a:r>
+                <mc:AlternateContent>
+                  <mc:Choice Requires="x"><a:r><a:t>wrong</a:t></a:r></mc:Choice>
+                  <mc:Fallback><a:r><a:t>fallback </a:t></a:r></mc:Fallback>
+                </mc:AlternateContent>
+                <a:r><a:t>after</a:t></a:r>
+              </a:p>
+              <mc:AlternateContent>
+                <mc:Choice Requires="a14">
+                  <mc:AlternateContent>
+                    <mc:Choice Requires="x"><a:p/></mc:Choice>
+                    <mc:Fallback><a:p><a:r><a:t>chosen</a:t></a:r><a:br/>
+                      <a:fld><a:t>field</a:t></a:fld></a:p></mc:Fallback>
+                  </mc:AlternateContent>
+                </mc:Choice>
+                <mc:Fallback><a:p><a:r><a:t>wrong</a:t></a:r></a:p></mc:Fallback>
+              </mc:AlternateContent>
+            </p:txBody>
+          </p:sp></p:spTree></p:cSld></p:notes>"#;
+        let doc = parse_preflighted_pptx_xml(xml).unwrap();
+        assert_eq!(
+            speaker_notes(doc.root_element()).as_deref(),
+            Some("Before fallback after\nchosen\nfield")
+        );
     }
 
     #[test]
