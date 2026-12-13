@@ -1962,7 +1962,9 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     type ScopedNode<'a, 'input> = (roxmltree::Node<'a, 'input>, Rc<MceScope>);
 
     fn understands(ns: &str) -> bool {
-        is_a_ns(Some(ns)) || is_p_ns(Some(ns)) || crate::shape::pptx_understands_ns(ns)
+        // Notes project plain text. Renderer-only extensions such as a14
+        // equations and ChartEx must leave their text alternatives eligible.
+        is_a_ns(Some(ns)) || is_p_ns(Some(ns))
     }
 
     // ECMA-376 Part 3 §§9.3–9.4. Substitute retained children in place,
@@ -13336,6 +13338,32 @@ mod tests {
     }
 
     #[test]
+    fn speaker_notes_use_text_fallback_for_renderer_extensions() {
+        let runs = r#"<mc:AlternateContent
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+            <mc:Choice Requires="a14">
+              <a14:m><m:oMathPara><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></m:oMathPara></a14:m>
+            </mc:Choice>
+            <mc:Fallback><a:r><a:t>equation </a:t></a:r></mc:Fallback>
+        </mc:AlternateContent>"#;
+        assert_eq!(
+            read_notes_runs(runs).as_deref(),
+            Some("Before equation after")
+        );
+
+        let chart = r#"<mc:AlternateContent xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+            <mc:Choice Requires="a cx"><cx:chart/></mc:Choice>
+            <mc:Choice Requires="a"><a:r><a:t>chart </a:t></a:r></mc:Choice>
+            <mc:Fallback><a:r><a:t>wrong</a:t></a:r></mc:Fallback>
+        </mc:AlternateContent>"#;
+        assert_eq!(
+            read_notes_runs(chart).as_deref(),
+            Some("Before chart after")
+        );
+    }
+
+    #[test]
     fn speaker_notes_select_compatibility_branches_in_order() {
         let xml = r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -13352,7 +13380,8 @@ mod tests {
                 <a:r><a:t>after</a:t></a:r>
               </a:p>
               <mc:AlternateContent>
-                <mc:Choice Requires="a14">
+                <mc:Choice Requires="a14"><a:p><a:r><a:t>wrong</a:t></a:r></a:p></mc:Choice>
+                <mc:Choice Requires="a">
                   <mc:AlternateContent>
                     <mc:Choice Requires="x"><a:p/></mc:Choice>
                     <mc:Fallback><a:p><a:r><a:t>chosen</a:t></a:r><a:br/>
