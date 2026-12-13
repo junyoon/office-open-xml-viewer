@@ -5999,7 +5999,10 @@ function drawShapeTextInRect(
   let blockH = 0;
   for (const line of lines) {
     const nextHeight = blockH + line.gapBefore + line.height;
-    if (txt.clipTextVertically && visibleLineCount > 0 && nextHeight > rect.height) break;
+    // Scaling the box and summing individually scaled lines can round in
+    // opposite directions. Allow roundoff proportional to the box and sum length.
+    const fitSlack = Number.EPSILON * rect.height * (visibleLineCount + 2);
+    if (txt.clipTextVertically && visibleLineCount > 0 && nextHeight - rect.height > fitSlack) break;
     blockH = nextHeight;
     visibleLineCount++;
   }

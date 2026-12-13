@@ -6,7 +6,7 @@ import type { ShapeText } from '../../xlsx/src/types.js';
 function render(
   horizontal: boolean,
   vertical: boolean,
-  { text = 'MMMMMMMM\nMMMMMMMM', wrap = 'none', anchor = 't', width = 60, height = 24 } = {},
+  { text = 'MMMMMMMM\nMMMMMMMM', wrap = 'none', anchor = 't', width = 60, height = 24, zoom = 1 } = {},
 ): Uint8ClampedArray {
   const ctx = new Canvas(180, 100).getContext('2d');
   ctx.translate(20, 20);
@@ -22,7 +22,7 @@ function render(
       }],
     }],
   };
-  drawShapeText(ctx as unknown as CanvasRenderingContext2D, body, width, height, 1);
+  drawShapeText(ctx as unknown as CanvasRenderingContext2D, body, width * zoom, height * zoom, zoom);
   // The clip must be scoped to this text box.
   ctx.fillRect(100, 60, 5, 5);
   return ctx.getImageData(0, 0, 180, 100).data;
@@ -55,4 +55,12 @@ describe('XLSX DrawingML text overflow', () => {
       expect(Buffer.from(render(true, false, { ...box, text })).equals(firstLine)).toBe(false);
     },
   );
+  it.each([1, 0.7])('retains both lines of an exact-fit box at zoom %s', (zoom) => {
+    const box = { text: 'MMMM\nMMMM', height: 48, zoom };
+    const bothLines = Buffer.from(render(false, false, box));
+    const firstLine = Buffer.from(render(false, false, { ...box, text: 'MMMM' }));
+    expect(bothLines.equals(firstLine)).toBe(false);
+    expect(Buffer.from(render(false, true, box)).equals(bothLines)).toBe(true);
+    expect(Buffer.from(render(false, true, { ...box, height: 47 })).equals(firstLine)).toBe(true);
+  });
 });
