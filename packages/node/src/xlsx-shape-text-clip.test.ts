@@ -6,12 +6,15 @@ import type { ShapeText } from '../../xlsx/src/types.js';
 function render(
   horizontal: boolean,
   vertical: boolean,
-  { text = 'MMMMMMMM\nMMMMMMMM', wrap = 'none', anchor = 't', width = 60, height = 24, zoom = 1 } = {},
+  {
+    text = 'MMMMMMMM\nMMMMMMMM', wrap = 'none', anchor = 't',
+    width = 60, height = 24, zoom = 1, tIns = 0, bIns = 0,
+  } = {},
 ): Uint8ClampedArray {
-  const ctx = new Canvas(180, 100).getContext('2d');
+  const ctx = new Canvas(180, 320).getContext('2d');
   ctx.translate(20, 20);
   const body: ShapeText = {
-    anchor, wrap, lIns: 0, tIns: 0, rIns: 0, bIns: 0,
+    anchor, wrap, lIns: 0, tIns, rIns: 0, bIns,
     clipTextHorizontally: horizontal,
     clipTextVertically: vertical,
     paragraphs: [{
@@ -25,7 +28,7 @@ function render(
   drawShapeText(ctx as unknown as CanvasRenderingContext2D, body, width * zoom, height * zoom, zoom);
   // The clip must be scoped to this text box.
   ctx.fillRect(100, 60, 5, 5);
-  return ctx.getImageData(0, 0, 180, 100).data;
+  return ctx.getImageData(0, 0, 180, 320).data;
 }
 
 describe('XLSX DrawingML text overflow', () => {
@@ -55,12 +58,18 @@ describe('XLSX DrawingML text overflow', () => {
       expect(Buffer.from(render(true, false, { ...box, text })).equals(firstLine)).toBe(false);
     },
   );
-  it.each([1, 0.7])('retains both lines of an exact-fit box at zoom %s', (zoom) => {
-    const box = { text: 'MMMM\nMMMM', height: 48, zoom };
+  it.each([
+    { zoom: 1, height: 48, tIns: 0, bIns: 0 },
+    { zoom: 0.7, height: 48, tIns: 0, bIns: 0 },
+    // 87 and 88 px insets leave 48 px for the same two lines.
+    { zoom: 1, height: 223, tIns: 828675, bIns: 838200 },
+    { zoom: 1.2, height: 223, tIns: 828675, bIns: 838200 },
+  ])('retains both exact-fit lines at zoom $zoom with shape height $height', (geometry) => {
+    const box = { ...geometry, text: 'MMMM\nMMMM' };
     const bothLines = Buffer.from(render(false, false, box));
     const firstLine = Buffer.from(render(false, false, { ...box, text: 'MMMM' }));
     expect(bothLines.equals(firstLine)).toBe(false);
     expect(Buffer.from(render(false, true, box)).equals(bothLines)).toBe(true);
-    expect(Buffer.from(render(false, true, { ...box, height: 47 })).equals(firstLine)).toBe(true);
+    expect(Buffer.from(render(false, true, { ...box, height: box.height - 1 })).equals(firstLine)).toBe(true);
   });
 });

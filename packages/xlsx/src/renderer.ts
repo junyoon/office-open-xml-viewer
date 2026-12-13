@@ -5625,9 +5625,10 @@ export function drawShapeText(
   // former empirical padX=7 / padY=4 constants with the real, per-side insets —
   // the box is inset asymmetrically when the shape authors distinct lIns/rIns or
   // tIns/bIns.
+  const pxPerEmu = cs / EMU_PER_PX;
   const rect = drawingMlTextRect(sw, sh, {
     lIns: txt.lIns, rIns: txt.rIns, tIns: txt.tIns, bIns: txt.bIns,
-  }, cs / EMU_PER_PX);
+  }, pxPerEmu);
   if (rect.width <= 0 || rect.height <= 0) return;
   if (!txt.clipTextHorizontally && !txt.clipTextVertically) {
     drawShapeTextInRect(ctx, txt, rect, cs, cjkFallback);
@@ -5640,7 +5641,13 @@ export function drawShapeText(
     // text placement and the width used to break wrapping lines.
     if (txt.clipTextHorizontally) clipCanvasHorizontally(ctx, 0, sw);
     if (txt.clipTextVertically) clipCanvasVertically(ctx, rect.top, rect.height);
-    drawShapeTextInRect(ctx, txt, rect, cs, cjkFallback);
+    // Scale and subtract the two insets separately. The resulting error can
+    // reflect the pre-subtraction magnitudes even when little height remains.
+    const geometryEpsilon = 2 * Number.EPSILON;
+    const boxHeightSlack = Math.abs(sh) * geometryEpsilon
+      + Math.abs(rect.top) * geometryEpsilon
+      + Math.abs(txt.bIns * pxPerEmu) * geometryEpsilon;
+    drawShapeTextInRect(ctx, txt, rect, cs, cjkFallback, boxHeightSlack);
   } finally {
     ctx.restore();
   }
@@ -5652,6 +5659,7 @@ function drawShapeTextInRect(
   rect: ReturnType<typeof drawingMlTextRect>,
   cs: number,
   cjkFallback?: CjkLang,
+  boxHeightSlack = 0,
 ): void {
   const padLeft = rect.left;
   const innerW = rect.width;
@@ -5999,9 +6007,8 @@ function drawShapeTextInRect(
   let blockH = 0;
   for (const line of lines) {
     const nextHeight = blockH + line.gapBefore + line.height;
-    // Scaling the box and summing individually scaled lines can round in
-    // opposite directions. Allow roundoff proportional to the box and sum length.
-    const fitSlack = Number.EPSILON * rect.height * (visibleLineCount + 2);
+    // Add the error budget for accumulating scaled line heights and gaps.
+    const fitSlack = boxHeightSlack + Number.EPSILON * rect.height * (visibleLineCount + 2);
     if (txt.clipTextVertically && visibleLineCount > 0 && nextHeight - rect.height > fitSlack) break;
     blockH = nextHeight;
     visibleLineCount++;
