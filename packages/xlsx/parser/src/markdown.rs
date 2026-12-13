@@ -14,6 +14,16 @@ use serde_json::Value;
 
 use crate::types::SharedString;
 
+/// Keep diagnostics on a single quoted line even when they include XML text.
+pub(crate) fn render_diagnostic(out: &mut String, message: &str, limit: u64) -> Result<(), u64> {
+    let _ = writeln!(out, "> {}\n", escape_text(message, TextContext::Heading));
+    let size = out.len() as u64;
+    if size > limit {
+        return Err(size);
+    }
+    Ok(())
+}
+
 /// Append one sheet's table to `out`. `Err(projected)` reports that the
 /// projected output would exceed `limit` bytes; the caller then fails the
 /// whole projection, so the partial `out` is discarded.
@@ -25,11 +35,8 @@ pub(crate) fn render_sheet(
 ) -> Result<(), u64> {
     let name = sheet["name"].as_str().unwrap_or("(unnamed)");
     let _ = writeln!(out, "## {}\n", escape_text(name, TextContext::Heading));
-    // A placeholder has no rows, just like a genuinely empty sheet. Keep
-    // the diagnostic on one quoted line even when it includes XML text.
     if let Some(error) = sheet["parseError"].as_str() {
-        let detail = escape_text(error, TextContext::Heading);
-        let _ = writeln!(out, "> Worksheet parsing failed. {detail}\n");
+        render_diagnostic(out, &format!("Worksheet parsing failed. {error}"), limit)?;
     }
     if out.len() as u64 > limit {
         return Err(out.len() as u64);
@@ -44,6 +51,7 @@ pub(crate) fn render_sheet(
     // spans [min_row..=max_row] × [min_col..=max_col], with gaps rendered as
     // empty cells. Cells are kept sparse: the bounding box of two cells at A1
     // and XFD1048576 must not allocate a dense 1048576 × 16384 grid.
+    let mut unresolved = 0usize;
     let mut min_row = u32::MAX;
     let mut max_row = 0u32;
     let mut min_col = u32::MAX;
@@ -54,7 +62,10 @@ pub(crate) fn render_sheet(
             continue;
         };
         for cell in cells {
-            let s = cell_display(cell, shared_strings);
+            let Some(s) = cell_display(cell, shared_strings) else {
+                unresolved += 1;
+                continue;
+            };
             if s.is_empty() {
                 continue;
             }
@@ -68,8 +79,14 @@ pub(crate) fn render_sheet(
             max_col = max_col.max(col);
         }
     }
+    if unresolved > 0 {
+        render_diagnostic(
+            out,
+            &format!("Unresolved shared string references: {unresolved}"),
+            limit,
+        )?;
+    }
     if max_row == 0 || max_col == 0 {
-        // Empty sheet — emit the heading only.
         return Ok(());
     }
 
@@ -91,7 +108,10 @@ pub(crate) fn render_sheet(
             if col < min_col || col > max_col {
                 continue;
             }
-            grid.insert((row_idx, col), cell_display(cell, shared_strings));
+            grid.insert(
+                (row_idx, col),
+                cell_display(cell, shared_strings).unwrap_or_default(),
+            );
         }
     }
 
@@ -161,21 +181,22 @@ fn write_table_row(out: &mut String, row: &[&str], n_cols: usize) {
     let _ = writeln!(out, "| {} |", cells.join(" | "));
 }
 
-fn cell_display<'a>(cell: &'a Value, shared_strings: &'a [SharedString]) -> Cow<'a, str> {
+/// None denotes an unresolved reference. A valid empty string is still Some.
+fn cell_display<'a>(cell: &'a Value, shared_strings: &'a [SharedString]) -> Option<Cow<'a, str>> {
     // CellValue has `rename_all = "camelCase"` so the JSON tag is lowercase
     // ("text"/"number"/...). PascalCase would silently never match — same
     // class of bug that hid pptx_extract_text earlier.
     let value = &cell["value"];
-    match value["type"].as_str().unwrap_or("empty") {
+    Some(match value["type"].as_str().unwrap_or("empty") {
         "text" => Cow::Borrowed(value["text"].as_str().unwrap_or("")),
         // A `t="s"` cell ships only an `si` index now; resolve it back to the
         // shared-string table's plain text (markdown drops runs anyway,
         // matching the `"text"` arm).
         "shared" => value["si"]
             .as_u64()
-            .and_then(|i| shared_strings.get(i as usize))
-            .map(|s| Cow::Borrowed(s.text.as_str()))
-            .unwrap_or_default(),
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| shared_strings.get(i))
+            .map(|s| Cow::Borrowed(s.text.as_str()))?,
         "number" => value["number"]
             .as_f64()
             .map(|n| Cow::Owned(format_number(n)))
@@ -186,7 +207,7 @@ fn cell_display<'a>(cell: &'a Value, shared_strings: &'a [SharedString]) -> Cow<
             .unwrap_or_default(),
         "error" => Cow::Borrowed(value["error"].as_str().unwrap_or("#ERR")),
         _ => Cow::Borrowed(""),
-    }
+    })
 }
 
 fn format_number(n: f64) -> String {
@@ -452,10 +473,9 @@ mod tests {
         );
     }
 
-    /// An out-of-range `si` resolves to empty text (historical fallback),
-    /// leaving no populated cell — the sheet renders as empty.
+    /// An unresolved reference needs a warning even without a table.
     #[test]
-    fn shared_cell_out_of_range_is_empty() {
+    fn shared_cell_out_of_range_warns_without_a_table() {
         let shared: Vec<SharedString> = Vec::new();
         let sheet = json!({
             "name": "Sheet1",
@@ -470,8 +490,13 @@ mod tests {
         });
         let mut out = String::new();
         render_sheet(&sheet, &shared, &mut out, u64::MAX).unwrap();
-        // No populated cells → only the heading is emitted (no table body).
         assert!(!out.contains('|'), "empty sheet must have no table: {out}");
+        assert!(out.contains(r"> Unresolved shared string references\: 1"));
+        let limit = out.len() as u64;
+        assert_eq!(
+            render_sheet(&sheet, &[], &mut String::new(), limit - 1),
+            Err(limit)
+        );
     }
 
     #[test]
