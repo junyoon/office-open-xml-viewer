@@ -910,6 +910,10 @@ fn finalize_projected_sheet_reusing(
         }
     };
     let defined_names = parse_defined_names_for_sheet(&wb_doc, sheet_index);
+    let theme_fonts = (
+        shared.theme_fonts.0.as_deref(),
+        shared.theme_fonts.1.as_deref(),
+    );
     let mut saw_chart_frame = false;
     let reused_charts = reuse
         .as_mut()
@@ -937,10 +941,7 @@ fn finalize_projected_sheet_reusing(
                     session: &mut reference_session,
                 }),
                 theme_colors,
-                (
-                    shared.theme_fonts.0.as_deref(),
-                    shared.theme_fonts.1.as_deref(),
-                ),
+                theme_fonts,
                 shared
                     .theme_format_scheme_present
                     .then_some(shared.theme_format_scheme.as_ref()),
@@ -953,6 +954,7 @@ fn finalize_projected_sheet_reusing(
                     drawings,
                     theme_colors,
                     shared.theme_format_scheme.as_ref(),
+                    theme_fonts,
                 ));
             }
         });
@@ -7062,6 +7064,65 @@ mod workbook_theme_tests {
             theme.format_scheme.lookup_fill_ref(1),
             ooxml_common::theme::StyleMatrixLookup::Entry(_)
         ));
+    }
+
+    #[test]
+    fn shape_font_ref_resolves_the_theme_face_without_overriding_explicit_runs() {
+        let entries = [
+            ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="sheet"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="theme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#),
+            ("xl/theme/theme1.xml", r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Theme Major"/></a:majorFont><a:minorFont><a:latin typeface="Theme Minor"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="drawing"/></worksheet>"#),
+            ("xl/worksheets/_rels/sheet1.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="drawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#),
+            ("xl/drawings/drawing1.xml", r#"
+                <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                    <xdr:oneCellAnchor>
+                        <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+                        <xdr:ext cx="914400" cy="914400"/>
+                        <xdr:sp>
+                            <xdr:nvSpPr><xdr:cNvPr id="1" name="Heading"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
+                            <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
+                            <xdr:style><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></xdr:style>
+                            <xdr:txBody><a:bodyPr wrap="square" vertOverflow="clip"/><a:lstStyle/><a:p>
+                                <a:r><a:rPr b="1" sz="1100"/><a:t>Project</a:t></a:r>
+                                <a:r><a:t> Updates</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t> A</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t> B</a:t></a:r>
+                            </a:p></xdr:txBody>
+                        </xdr:sp>
+                        <xdr:clientData/>
+                    </xdr:oneCellAnchor>
+                </xdr:wsDr>"#),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, body) in entries {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        crate::write_test_content_types(&mut zip);
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut archive = XlsxZip::new(Cursor::new(bytes)).unwrap();
+        let shared = WorkbookShared::load(&mut archive).unwrap();
+        let bytes = parse_sheet_with(&mut archive, &shared, 0, "Sheet1").unwrap();
+        let sheet: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = &sheet["shapeGroups"][0]["shapes"][0]["text"];
+        assert_eq!(body["clipTextVertically"], true);
+        let fonts: Vec<_> = body["paragraphs"][0]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["fontFace"].as_str())
+            .collect();
+        assert_eq!(
+            fonts,
+            [
+                Some("Theme Minor"),
+                Some("Theme Minor"),
+                Some("Explicit Face"),
+                Some("Theme Major"),
+            ]
+        );
     }
 
     #[test]

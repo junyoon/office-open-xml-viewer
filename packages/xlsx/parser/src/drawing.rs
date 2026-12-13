@@ -1333,6 +1333,7 @@ pub(crate) fn collect_shapes(
     transform: DrawingGroupTransform,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&str>, Option<&str>),
     rid_urls: &HashMap<String, String>,
     out: &mut Vec<ShapeInfo>,
     depth: DepthGuard,
@@ -1395,6 +1396,7 @@ pub(crate) fn collect_shapes(
                 child_transform,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 out,
                 child_depth,
@@ -1481,7 +1483,7 @@ pub(crate) fn collect_shapes(
 
             // <xdr:style> drives fallbacks: <a:fillRef> supplies a fill when
             // <xdr:spPr> didn't, and <a:fontRef> supplies the run-default text
-            // color (ECMA-376 §20.5.2.30 `<xdr:style>`). Real-world text boxes
+            // face and color (ECMA-376 §20.5.2.30 `<xdr:style>`). Real-world text boxes
             // saved by Excel often leave `<xdr:spPr>` without `<a:solidFill>`
             // and rely on the style's fillRef + fontRef pair (e.g. accent1
             // background + lt1 white text). We resolve scheme colors here
@@ -1496,13 +1498,18 @@ pub(crate) fn collect_shapes(
                         .find(|n| n.is_element() && n.tag_name().name() == "fillRef")
                 })
                 .and_then(|n| resolve_xlsx_fill_ref(n, theme_colors, theme_format_scheme));
-            let style_text_color = style_node
+            let font_ref = style_node
                 .as_ref()
                 .and_then(|s| {
                     s.children()
                         .find(|n| n.is_element() && n.tag_name().name() == "fontRef")
-                })
-                .and_then(|n| parse_solid_fill(&n, theme_colors));
+                });
+            let style_text_color = font_ref.and_then(|n| parse_solid_fill(&n, theme_colors));
+            let style_latin_face = match font_ref.and_then(|n| n.attribute("idx")) {
+                Some("major") => theme_fonts.0,
+                Some("minor") => theme_fonts.1,
+                _ => None,
+            };
             if !has_direct_fill && !has_no_fill {
                 fill = style_fill;
             }
@@ -1550,16 +1557,29 @@ pub(crate) fn collect_shapes(
                 .children()
                 .find(|n| n.is_element() && n.tag_name().name() == "txBody")
                 .and_then(|tb| parse_tx_body(&tb, theme_colors));
-            if let (Some(t), Some(default_color)) = (text.as_mut(), style_text_color) {
-                for p in t.paragraphs.iter_mut() {
-                    for r in p.runs.iter_mut() {
-                        match r {
-                            ShapeTextRun::Text { color, .. } | ShapeTextRun::Math { color, .. } => {
-                                if color.is_none() {
-                                    *color = Some(default_color.clone());
+            if let Some(body) = &mut text {
+                for paragraph in &mut body.paragraphs {
+                    for run in &mut paragraph.runs {
+                        let color = match run {
+                            ShapeTextRun::Text { font_face, color, .. } => {
+                                // A run's own Latin face wins over the shape's fontRef.
+                                // Theme tokens name their collection independently of fontRef.
+                                let theme_face = match font_face.as_deref() {
+                                    Some("+mj-lt") => theme_fonts.0,
+                                    Some("+mn-lt") => theme_fonts.1,
+                                    None => style_latin_face,
+                                    _ => None,
+                                };
+                                if let Some(face) = theme_face {
+                                    *font_face = Some(face.to_owned());
                                 }
+                                color
                             }
-                            ShapeTextRun::Break => {}
+                            ShapeTextRun::Math { color, .. } => color,
+                            ShapeTextRun::Break => continue,
+                        };
+                        if color.is_none() {
+                            *color = style_text_color.clone();
                         }
                     }
                 }
@@ -1738,7 +1758,13 @@ pub(crate) fn parse_shape_anchors(
     let Ok(doc) = parse_guarded(drawing_xml) else {
         return Vec::new();
     };
-    parse_shape_doc_anchors(&doc, theme_colors, theme_format_scheme, rid_urls)
+    parse_shape_doc_anchors(
+        &doc,
+        theme_colors,
+        theme_format_scheme,
+        (None, None),
+        rid_urls,
+    )
 }
 
 /// [`parse_shape_anchors`] over an already parsed drawing part.
@@ -1746,6 +1772,7 @@ fn parse_shape_doc_anchors(
     doc: &roxmltree::Document<'_>,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&str>, Option<&str>),
     rid_urls: &HashMap<String, String>,
 ) -> Vec<ShapeAnchor> {
     let mut anchors: Vec<ShapeAnchor> = Vec::new();
@@ -1900,6 +1927,7 @@ fn parse_shape_doc_anchors(
                 root_transform,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 &mut shapes,
                 DepthGuard::root(),
@@ -1971,6 +1999,7 @@ fn parse_shape_doc_anchors(
                 DrawingGroupTransform::IDENTITY,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 &mut shapes,
                 DepthGuard::root(),
@@ -2021,6 +2050,7 @@ pub(crate) fn load_sheet_shape_groups(
     drawings: &[ParsedSheetDrawing<'_>],
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&str>, Option<&str>),
 ) -> Vec<ShapeAnchor> {
     let mut all: Vec<ShapeAnchor> = Vec::new();
     for drawing in drawings {
@@ -2033,6 +2063,7 @@ pub(crate) fn load_sheet_shape_groups(
                 doc,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 &rid_urls,
             ));
         }
@@ -5417,6 +5448,7 @@ mod group_transform_contract_tests {
             }),
             &[],
             &ThemeFormatScheme::default(),
+            (None, None),
             &HashMap::new(),
             &mut shapes,
             DepthGuard::root(),
