@@ -1878,7 +1878,7 @@ fn parse_slide(
     debug_assert_eq!(elements.len(), element_sources.len());
 
     // ── Notes slide & comments (Phase 2 surfacing only — no rendering) ────
-    let notes = load_notes_slide(zip, slide_part, rels);
+    let notes = load_notes_slide(zip, slide_part, slide_rels_xml);
     let comments = load_pptx_comments(
         zip,
         slide_part,
@@ -1937,37 +1937,68 @@ fn broken_slide(index: usize, part: &str, detail: &str) -> Slide {
 fn load_notes_slide(
     zip: &mut PptxZip,
     slide_part: &str,
-    rels: &HashMap<String, String>,
+    rels_xml: &str,
 ) -> Option<String> {
-    // Notes are projected to plain text only (no color/font/format model).
-    // Their §14.2.8 theme override therefore has no observable style to resolve.
-    // rels here is the slide's _rels map (rId → Target) parsed by the caller.
-    // The relationship Type ends with "/notesSlide". The cleanest way to find
-    // the right entry is to look at every value in the map and pick the one
-    // pointing at "../notesSlides/...".
-    let target = rels.values().find(|t| t.contains("notesSlides/"))?;
-    let path = if target.starts_with('/') {
-        target.trim_start_matches('/').to_string()
-    } else {
-        resolve_path(slide_part, target)
-    };
-    let xml = read_zip_str(zip, &path).ok()?;
+    let target = find_internal_rel_target_by_types(
+        rels_xml,
+        &[
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide",
+            "http://purl.oclc.org/ooxml/officeDocument/relationships/notesSlide",
+        ],
+    )?;
+    let xml = read_zip_str(zip, &resolve_path(slide_part, &target)).ok()?;
     let doc = parse_preflighted_pptx_xml(&xml).ok()?;
+    speaker_notes(doc.root_element())
+}
+
+/// Only the body placeholder contains speaker notes. Other shapes on the
+/// printed notes page can contain slide numbers, headers or arbitrary text.
+fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
+    use ooxml_common::ns::is_a_ns;
+
+    fn p_child<'a, 'input>(
+        parent: roxmltree::Node<'a, 'input>,
+        name: &str,
+    ) -> Option<roxmltree::Node<'a, 'input>> {
+        parent
+            .children()
+            .find(|n| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
+    }
+
+    if !root.has_tag_name("notes") || !is_p_ns(root.tag_name().namespace()) {
+        return None;
+    }
+    let tree = p_child(p_child(root, "cSld")?, "spTree")?;
+    let shape = tree.children().find(|n| {
+        n.has_tag_name("sp")
+            && is_p_ns(n.tag_name().namespace())
+            && p_child(*n, "nvSpPr")
+                .and_then(|nv| p_child(nv, "nvPr"))
+                .and_then(|props| p_child(props, "ph"))
+                .and_then(|ph| ph.attribute("type"))
+                == Some("body")
+    })?;
+    let body = p_child(shape, "txBody")?;
+    let drawing = |n: &roxmltree::Node<'_, '_>| n.is_element() && is_a_ns(n.tag_name().namespace());
     let mut buf = String::new();
-    let mut prev_was_text = false;
-    for n in doc.descendants() {
-        if !n.is_element() {
-            continue;
-        }
-        let name = n.tag_name().name();
-        if name == "p" && prev_was_text {
+    for (i, paragraph) in body
+        .children()
+        .filter(drawing)
+        .filter(|n| n.has_tag_name("p"))
+        .enumerate()
+    {
+        if i > 0 {
             buf.push('\n');
-            prev_was_text = false;
         }
-        if name == "t" {
-            if let Some(s) = n.text() {
-                buf.push_str(s);
-                prev_was_text = true;
+        for run in paragraph.children().filter(drawing) {
+            match run.tag_name().name() {
+                "br" => buf.push('\n'),
+                "r" | "fld" => {
+                    if let Some(t) = run.children().filter(drawing).find(|n| n.has_tag_name("t")) {
+                        buf.push_str(t.text().unwrap_or_default());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4318,7 +4349,7 @@ mod tests {
         let rels = r#"<Relationship Id="rNotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/><Relationship Id="rComments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment1.xml"/>"#;
         let base = build_align_pptx_with_rels(&slide_sp, "", "", rels, "", "");
         let notes = format!(
-            r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><a:p><a:r><a:t xml:space="preserve">{INLINE}&#13;{LINES}</a:t></a:r></a:p></p:spTree></p:cSld></p:notes>"#
+            r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t xml:space="preserve">{INLINE}&#13;{LINES}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
         );
         let comments = format!(
             r#"<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0"><p:text>{INLINE}&#13;{LINES}</p:text></p:cm></p:cmLst>"#
@@ -13213,6 +13244,32 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn speaker_notes_keep_only_body_runs_fields_and_breaks() {
+        let xml = r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:x="urn:other">
+            <p:cSld><p:spTree>
+              <p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+                <p:txBody><a:p><a:fld><a:t>42</a:t></a:fld></a:p></p:txBody></p:sp>
+              <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                <p:txBody><a:p><a:r><a:t>one</a:t></a:r><a:r><a:t>!</a:t></a:r><a:br/>
+                  <a:fld><a:t>two</a:t></a:fld><x:r><a:t>ignored</a:t></x:r></a:p>
+                  <a:p/><a:p><a:r><a:t>three</a:t></a:r></a:p></p:txBody></p:sp>
+              <p:sp><p:txBody><a:p><a:r><a:t>extra</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:notes>"#;
+        let read =
+            |xml: &str| speaker_notes(parse_preflighted_pptx_xml(xml).unwrap().root_element());
+        let strict = xml
+            .replace(
+                "http://schemas.openxmlformats.org/",
+                "http://purl.oclc.org/ooxml/",
+            )
+            .replace("/2006/main", "/main");
+        assert_eq!(read(&strict), read(xml));
+        assert_eq!(read(xml).as_deref(), Some("one!\ntwo\n\nthree"));
+        assert_eq!(read(&xml.replace("type=\"body\"", "type=\"ftr\"")), None);
+    }
+
     /// OPC permits a presentation relationship to point at a slide outside the
     /// conventional `ppt/slides/` folder. Every relationship part name and
     /// relative Target below is therefore rooted at the actual source part
@@ -13221,12 +13278,12 @@ mod tests {
         const PRESENTATION: &str = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#;
         const PRESENTATION_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/custom/deck/slides/slide.xml"/></Relationships>"#;
         const SLIDE: &str = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name="g"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:pic><p:nvPicPr><p:cNvPr id="2" name="NestedImage"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rImg"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic></p:spTree></p:cSld></p:sld>"#;
-        const SLIDE_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../layouts/layout.xml"/><Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image.png"/><Relationship Id="rNotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notes.xml"/><Relationship Id="rComments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment.xml"/></Relationships>"#;
+        const SLIDE_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../layouts/layout.xml"/><Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image.png"/><Relationship Id="rNotes" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/notesSlide" Target="../annotations/notes.xml"/><Relationship Id="rComments" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments/comment.xml"/></Relationships>"#;
         const LAYOUT: &str = r#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="123456"/></a:solidFill></p:bgPr></p:bg><p:spTree/></p:cSld></p:sldLayout>"#;
         const LAYOUT_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../masters/master.xml"/></Relationships>"#;
         const MASTER: &str = r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sldMaster>"#;
         const MASTER_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
-        const NOTES: &str = r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><a:p><a:r><a:t>Nested note</a:t></a:r></a:p></p:spTree></p:cSld></p:notes>"#;
+        const NOTES: &str = r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Nested note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#;
         const COMMENTS: &str = r#"<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0"><p:text>Nested comment</p:text></p:cm></p:cmLst>"#;
 
         zip_with_parts(&[
@@ -13250,7 +13307,7 @@ mod tests {
                 "custom/deck/masters/_rels/master.xml.rels",
                 MASTER_RELS.as_bytes(),
             ),
-            ("custom/deck/notesSlides/notes.xml", NOTES.as_bytes()),
+            ("custom/deck/annotations/notes.xml", NOTES.as_bytes()),
             ("custom/deck/comments/comment.xml", COMMENTS.as_bytes()),
             ("custom/deck/media/image.png", b"not-a-png"),
         ])
