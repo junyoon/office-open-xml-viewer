@@ -7067,7 +7067,7 @@ mod workbook_theme_tests {
     }
 
     #[test]
-    fn shape_font_ref_resolves_the_theme_face_without_overriding_explicit_runs() {
+    fn shape_font_ref_resolves_after_authored_latin_faces() {
         let entries = [
             ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="sheet"/></sheets></workbook>"#),
             ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="theme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#),
@@ -7083,11 +7083,20 @@ mod workbook_theme_tests {
                             <xdr:nvSpPr><xdr:cNvPr id="1" name="Heading"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
                             <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
                             <xdr:style><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></xdr:style>
-                            <xdr:txBody><a:bodyPr wrap="square" vertOverflow="clip"/><a:lstStyle/><a:p>
+                            <xdr:txBody><a:bodyPr wrap="square" vertOverflow="clip"/><a:lstStyle>
+                                <a:lvl2pPr><a:defRPr><a:latin typeface="List Face"/></a:defRPr></a:lvl2pPr>
+                            </a:lstStyle><a:p>
                                 <a:r><a:rPr b="1" sz="1100"/><a:t>Project</a:t></a:r>
                                 <a:r><a:t> Updates</a:t></a:r>
                                 <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t> A</a:t></a:r>
                                 <a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t> B</a:t></a:r>
+                            </a:p><a:p>
+                                <a:pPr lvl="1"><a:defRPr><a:latin typeface="+mj-lt"/></a:defRPr></a:pPr>
+                                <a:r><a:rPr sz="1100"/><a:t>Paragraph theme face</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t>Direct face</a:t></a:r>
+                            </a:p><a:p>
+                                <a:pPr lvl="1"><a:defRPr sz="1100"/></a:pPr>
+                                <a:r><a:t>List level face</a:t></a:r>
                             </a:p></xdr:txBody>
                         </xdr:sp>
                         <xdr:clientData/>
@@ -7123,6 +7132,9 @@ mod workbook_theme_tests {
                 Some("Theme Major"),
             ]
         );
+        assert_eq!(body["paragraphs"][1]["runs"][0]["fontFace"], "Theme Major");
+        assert_eq!(body["paragraphs"][1]["runs"][1]["fontFace"], "Explicit Face");
+        assert_eq!(body["paragraphs"][2]["runs"][0]["fontFace"], "List Face");
     }
 
     #[test]

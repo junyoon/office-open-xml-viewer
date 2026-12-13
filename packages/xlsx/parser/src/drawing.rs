@@ -15,6 +15,7 @@ use ooxml_common::drawing::{DrawingGroupSpec, DrawingGroupTransform, DrawingRect
 use ooxml_common::ns::{attr_ns, is_a_ns, is_xdr_ns, relationships};
 use ooxml_common::theme::ThemeFormatScheme;
 use ooxml_common::units::EMU_PER_PX_96DPI;
+use ooxml_common::xml_node::child;
 use std::collections::HashMap;
 // `Cursor` is only used to build in-memory archives in this module's tests; the
 // production archive type is `crate::XlsxZip`.
@@ -1074,11 +1075,37 @@ pub(crate) fn parse_tx_body(
     let auto_fit = body.auto_fit;
     let font_scale = body.font_scale;
     let ln_spc_reduction = body.ln_spc_reduction;
+    const LIST_LEVEL_TAGS: [&str; 9] = [
+        "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr",
+        "lvl9pPr",
+    ];
+    let list_style = child(*tx_body, "lstStyle");
+    let default_latin =
+        |properties| child(child(properties, "defRPr")?, "latin")?.attribute("typeface");
+    let list_default_latin = list_style
+        .and_then(|style| child(style, "defPPr"))
+        .and_then(default_latin);
+    let level_latin = LIST_LEVEL_TAGS.map(|tag| {
+        list_style
+            .and_then(|style| child(style, tag))
+            .and_then(default_latin)
+    });
     let mut paragraphs: Vec<ShapeParagraph> = Vec::new();
     for c in tx_body.children().filter(|n| n.is_element()) {
         match c.tag_name().name() {
             "bodyPr" => {}
             "p" => {
+                // ECMA-376 §21.1.2.3.2: defRPr supplies defaults for runs
+                // without their own value. The paragraph precedes its list style.
+                let paragraph_properties = child(c, "pPr");
+                let level = paragraph_properties
+                    .and_then(|properties| properties.attribute("lvl"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let paragraph_latin = paragraph_properties
+                    .and_then(default_latin)
+                    .or_else(|| level_latin.get(level).copied().flatten())
+                    .or(list_default_latin);
                 let mut align = String::from("l");
                 let mut rtl = false;
                 let mut mar_l: Option<i64> = None;
@@ -1104,8 +1131,7 @@ pub(crate) fn parse_tx_body(
                                 .unwrap_or(false);
                             // ECMA-376 §21.1.2.2.7 (`CT_TextParagraphProperties`)
                             // direct indent attributes (EMU). `indent` may be
-                            // negative (hanging). Direct-attribute-only — xlsx
-                            // text boxes have no lstStyle/level cascade.
+                            // negative (hanging). Paragraph geometry uses direct properties.
                             mar_l = pc.attribute("marL").and_then(|v| v.parse().ok());
                             mar_r = pc.attribute("marR").and_then(|v| v.parse().ok());
                             indent = pc.attribute("indent").and_then(|v| v.parse().ok());
@@ -1225,7 +1251,8 @@ pub(crate) fn parse_tx_body(
                                     size,
                                     spacing,
                                     color,
-                                    font_face,
+                                    font_face: font_face
+                                        .or_else(|| paragraph_latin.map(str::to_owned)),
                                     font_face_ea,
                                     font_face_cs,
                                     font_face_sym,
@@ -1562,7 +1589,7 @@ pub(crate) fn collect_shapes(
                     for run in &mut paragraph.runs {
                         let color = match run {
                             ShapeTextRun::Text { font_face, color, .. } => {
-                                // A run's own Latin face wins over the shape's fontRef.
+                                // Run and paragraph Latin faces win over the shape's fontRef.
                                 // Theme tokens name their collection independently of fontRef.
                                 let theme_face = match font_face.as_deref() {
                                     Some("+mj-lt") => theme_fonts.0,
