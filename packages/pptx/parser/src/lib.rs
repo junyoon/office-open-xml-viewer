@@ -1954,68 +1954,92 @@ fn load_notes_slide(
 /// Only the body placeholder contains speaker notes. Other shapes on the
 /// printed notes page can contain slide numbers, headers or arbitrary text.
 fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
+    use ooxml_common::bounded_xml::{MceScope, MCE_NS};
+    use ooxml_common::mce::{derive_scope, select_alternate_content};
     use ooxml_common::ns::is_a_ns;
+    use std::rc::Rc;
 
-    // ECMA-376 Part 3 §9.3 substitutes only the selected branch at the
-    // wrapper's position. Keep ordinary children opaque at every level.
+    type ScopedNode<'a, 'input> = (roxmltree::Node<'a, 'input>, Rc<MceScope>);
+
+    fn understands(ns: &str) -> bool {
+        is_a_ns(Some(ns)) || is_p_ns(Some(ns)) || crate::shape::pptx_understands_ns(ns)
+    }
+
+    // ECMA-376 Part 3 §§9.3–9.4. Substitute retained children in place,
+    // restoring the parent's scope when traversal resumes at a sibling.
     fn children<'a, 'input>(
-        parent: roxmltree::Node<'a, 'input>,
-    ) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
-        let mut current = parent.children();
-        let mut pending = Vec::new();
+        (parent, inherited): ScopedNode<'a, 'input>,
+    ) -> impl Iterator<Item = ScopedNode<'a, 'input>> {
+        let mut pending = vec![(parent.children(), inherited)];
         std::iter::from_fn(move || loop {
-            let Some(node) = current.next() else {
-                current = pending.pop()?;
+            let (siblings, inherited) = pending.last_mut()?;
+            let Some(node) = siblings.next() else {
+                pending.pop();
                 continue;
             };
-            if !node.has_tag_name((ooxml_common::bounded_xml::MCE_NS, "AlternateContent")) {
-                return Some(node);
+            if !node.is_element() {
+                continue;
             }
-            if let Some(branch) = ooxml_common::mce::select_alternate_content(
-                node,
-                &crate::shape::pptx_understands_ns,
-            ) {
-                pending.push(std::mem::replace(&mut current, branch.children()));
+            let scope = derive_scope(node, inherited);
+            if node.has_tag_name((MCE_NS, "AlternateContent")) {
+                if let Some(branch) = select_alternate_content(node, &understands) {
+                    pending.push((branch.children(), derive_scope(branch, &scope)));
+                }
+                continue;
             }
+            let tag = node.tag_name();
+            if let Some(ns) = tag.namespace() {
+                if ns != MCE_NS && !understands(ns) && scope.is_ignorable(ns) {
+                    if scope.processes_content(ns, tag.name()) {
+                        pending.push((node.children(), scope));
+                    }
+                    continue;
+                }
+            }
+            return Some((node, scope));
         })
     }
 
     fn p_child<'a, 'input>(
-        parent: roxmltree::Node<'a, 'input>,
+        parent: ScopedNode<'a, 'input>,
         name: &str,
-    ) -> Option<roxmltree::Node<'a, 'input>> {
-        children(parent).find(|n| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
+    ) -> Option<ScopedNode<'a, 'input>> {
+        children(parent).find(|(n, _)| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
     }
 
     if !root.has_tag_name("notes") || !is_p_ns(root.tag_name().namespace()) {
         return None;
     }
+    let root = (root, derive_scope(root, &MceScope::root()));
     let tree = p_child(p_child(root, "cSld")?, "spTree")?;
-    let shape = children(tree).find(|n| {
+    let shape = children(tree).find(|(n, scope)| {
         n.has_tag_name("sp")
             && is_p_ns(n.tag_name().namespace())
-            && p_child(*n, "nvSpPr")
+            && p_child((*n, scope.clone()), "nvSpPr")
                 .and_then(|nv| p_child(nv, "nvPr"))
                 .and_then(|props| p_child(props, "ph"))
-                .and_then(|ph| ph.attribute("type"))
+                .and_then(|(ph, _)| ph.attribute("type"))
                 == Some("body")
     })?;
     let body = p_child(shape, "txBody")?;
-    let drawing = |n: &roxmltree::Node<'_, '_>| n.is_element() && is_a_ns(n.tag_name().namespace());
+    let drawing = |(n, _): &ScopedNode<'_, '_>| is_a_ns(n.tag_name().namespace());
     let mut buf = String::new();
     for (i, paragraph) in children(body)
         .filter(drawing)
-        .filter(|n| n.has_tag_name("p"))
+        .filter(|(n, _)| n.has_tag_name("p"))
         .enumerate()
     {
         if i > 0 {
             buf.push('\n');
         }
         for run in children(paragraph).filter(drawing) {
-            match run.tag_name().name() {
+            match run.0.tag_name().name() {
                 "br" => buf.push('\n'),
                 "r" | "fld" => {
-                    if let Some(t) = children(run).filter(drawing).find(|n| n.has_tag_name("t")) {
+                    if let Some((t, _)) = children(run)
+                        .filter(drawing)
+                        .find(|(n, _)| n.has_tag_name("t"))
+                    {
                         buf.push_str(t.text().unwrap_or_default());
                     }
                 }
@@ -13263,6 +13287,52 @@ mod tests {
             presentation.slides[0].elements[0],
             SlideElement::Shape(_)
         ));
+    }
+
+    fn read_notes_runs(runs: &str) -> Option<String> {
+        let xml = format!(
+            r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:sa="http://purl.oclc.org/ooxml/drawingml/main"
+            xmlns:sp="http://purl.oclc.org/ooxml/presentationml/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:x="urn:unknown" mc:Ignorable="x" mc:ProcessContent="x:wrap">
+          <p:cSld><p:spTree><p:sp>
+            <p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>Before </a:t></a:r>{runs}<a:r><a:t>after</a:t></a:r></a:p></p:txBody>
+          </p:sp></p:spTree></p:cSld></p:notes>"#
+        );
+        speaker_notes(parse_preflighted_pptx_xml(&xml).unwrap().root_element())
+    }
+
+    #[test]
+    fn speaker_notes_inherit_process_content() {
+        let runs = r#"<x:wrap><a:r><a:t>retained </a:t></a:r></x:wrap>
+            <x:wrap xmlns:x="urn:other"><a:r><a:t>wrong</a:t></a:r></x:wrap>
+            <mc:AlternateContent xmlns:y="urn:y" mc:Ignorable="y">
+              <mc:Fallback mc:ProcessContent="y:*"><y:item><a:r><x:wrap><a:t>nested </a:t></x:wrap></a:r></y:item></mc:Fallback>
+            </mc:AlternateContent>
+            <x:skip><x:wrap><a:r><a:t>wrong</a:t></a:r></x:wrap></x:skip>"#;
+        assert_eq!(
+            read_notes_runs(runs).as_deref(),
+            Some("Before retained nested after")
+        );
+    }
+
+    #[test]
+    fn speaker_notes_select_core_namespaces() {
+        for prefix in ["a", "p", "sa", "sp"] {
+            let runs = format!(
+                r#"<mc:AlternateContent>
+                <mc:Choice Requires="{prefix}"><a:r><a:t>selected </a:t></a:r></mc:Choice>
+                <mc:Fallback><a:r><a:t>wrong</a:t></a:r></mc:Fallback>
+            </mc:AlternateContent>"#
+            );
+            assert_eq!(
+                read_notes_runs(&runs).as_deref(),
+                Some("Before selected after")
+            );
+        }
     }
 
     #[test]
