@@ -1975,7 +1975,19 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         Core,
         NotesParagraphs,
         NotesRuns,
+        RecoveredParagraphs,
+        RecoveredRuns,
         Math,
+    }
+
+    impl Projection {
+        fn recovered(self) -> Self {
+            match self {
+                Self::NotesParagraphs => Self::RecoveredParagraphs,
+                Self::NotesRuns => Self::RecoveredRuns,
+                other => other,
+            }
+        }
     }
 
     fn understands_math(ns: &str) -> bool {
@@ -2037,7 +2049,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         matches_run: impl FnMut(ScopedNode<'a, 'input>) -> bool,
     ) -> bool {
         let mut projected = children(branch, projection);
-        if matches!(level, Projection::NotesParagraphs) {
+        if matches!(
+            level,
+            Projection::NotesParagraphs | Projection::RecoveredParagraphs
+        ) {
             projected
                 .filter(is_paragraph)
                 .flat_map(|paragraph| children(paragraph, projection))
@@ -2047,6 +2062,23 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         }
     }
 
+    fn branch_has_text<'a>(
+        branch: roxmltree::Node<'a, '_>,
+        scope: &Rc<DomMceScope<'a>>,
+        level: Projection,
+    ) -> bool {
+        branch_has_run(
+            ScopedNode {
+                node: branch,
+                scope: derive_scope(branch, scope),
+                math: false,
+            },
+            level,
+            Projection::Core,
+            |run| drawing_run_text(run).is_some_and(|text| !text.trim().is_empty()),
+        )
+    }
+
     fn select_notes_branch<'a, 'input>(
         node: roxmltree::Node<'a, 'input>,
         scope: &Rc<DomMceScope<'a>>,
@@ -2054,17 +2086,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     ) -> Option<(roxmltree::Node<'a, 'input>, Projection)> {
         let plain = select_alternate_content(node, &understands);
         if plain.is_some_and(|branch| {
-            branch.has_tag_name((MCE_NS, "Choice"))
-                || branch_has_run(
-                    ScopedNode {
-                        node: branch,
-                        scope: derive_scope(branch, scope),
-                        math: false,
-                    },
-                    level,
-                    Projection::Core,
-                    |run| drawing_run_text(run).is_some_and(|text| !text.trim().is_empty()),
-                )
+            branch.has_tag_name((MCE_NS, "Choice")) || branch_has_text(branch, scope, level)
         }) {
             return plain.map(|branch| (branch, level));
         }
@@ -2081,12 +2103,12 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                             math: true,
                         },
                         level,
-                        Projection::Math,
+                        level.recovered(),
                         |run| equation_fragments(run).any(|text| !text.trim().is_empty()),
                     )
             })
             // Carry the exact recovery projection through the selected subtree.
-            .map(|branch| (branch, Projection::Math))
+            .map(|branch| (branch, level.recovered()))
             .or_else(|| plain.map(|branch| (branch, level)))
     }
 
@@ -2097,7 +2119,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         projection: Projection,
     ) -> impl Iterator<Item = ScopedNode<'a, 'input>> {
         let projection = if parent.math {
-            Projection::Math
+            projection.recovered()
         } else {
             projection
         };
@@ -2120,6 +2142,14 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                     Projection::NotesParagraphs | Projection::NotesRuns => {
                         select_notes_branch(node, &scope, projection)
                     }
+                    Projection::RecoveredParagraphs | Projection::RecoveredRuns => {
+                        // Recovery applies to equations, while ordinary text
+                        // alternatives retain priority at each nested choice.
+                        select_alternate_content(node, &understands)
+                            .filter(|branch| branch_has_text(*branch, &scope, projection))
+                            .or_else(|| select_alternate_content(node, &understands_math))
+                            .map(|branch| (branch, projection))
+                    }
                     Projection::Math => select_alternate_content(node, &understands_math)
                         .map(|branch| (branch, projection)),
                 };
@@ -2133,7 +2163,9 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                 let understood = match projection {
                     Projection::Core | Projection::NotesParagraphs => understands(ns),
                     Projection::NotesRuns => understands(ns) || is_equation(node),
-                    Projection::Math => understands_math(ns),
+                    Projection::RecoveredParagraphs
+                    | Projection::RecoveredRuns
+                    | Projection::Math => understands_math(ns),
                 };
                 if ns != MCE_NS && !understood && scope.is_ignorable(ns) {
                     if scope.processes_content(ns, tag.name()) {
@@ -2145,7 +2177,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             return Some(ScopedNode {
                 node,
                 scope,
-                math: matches!(projection, Projection::Math),
+                math: matches!(
+                    projection,
+                    Projection::RecoveredParagraphs | Projection::RecoveredRuns
+                ),
             });
         })
     }
@@ -13623,6 +13658,27 @@ mod tests {
           <mc:Fallback><a:br/></mc:Fallback>
         </mc:AlternateContent>"#;
         assert_eq!(read_notes_runs(runs).as_deref(), Some("Before 𝑥 after"));
+    }
+
+    #[test]
+    fn speaker_notes_preserve_text_fallback_beside_recovered_math() {
+        let runs = r#"<mc:AlternateContent
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+          <mc:Choice Requires="a14">
+            <a14:m><m:oMath><m:r><m:t>𝑥 </m:t></m:r></m:oMath></a14:m>
+            <mc:AlternateContent>
+              <mc:Choice Requires="a14">
+                <a14:m><m:oMath><m:r><m:t> </m:t></m:r></m:oMath></a14:m>
+              </mc:Choice>
+              <mc:Fallback><a:r><a:t>fallback </a:t></a:r></mc:Fallback>
+            </mc:AlternateContent>
+          </mc:Choice>
+        </mc:AlternateContent>"#;
+        assert_eq!(
+            read_notes_runs(runs).as_deref(),
+            Some("Before 𝑥 fallback after")
+        );
     }
 
     #[test]
