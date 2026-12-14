@@ -1953,12 +1953,18 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     use ooxml_common::bounded_xml::MCE_NS;
     use ooxml_common::mce::{derive_scope, select_alternate_content, DomMceScope};
     use ooxml_common::ns::{is_a_ns, is_m_ns};
+    use std::cell::RefCell;
     use std::rc::Rc;
+
+    type NotesBranch<'a, 'input> = (roxmltree::Node<'a, 'input>, Projection);
+    type BranchChoices<'a, 'input> =
+        RefCell<HashMap<(roxmltree::NodeId, Projection), Option<NotesBranch<'a, 'input>>>>;
 
     #[derive(Clone)]
     struct ScopedNode<'a, 'input> {
         node: roxmltree::Node<'a, 'input>,
         scope: Rc<DomMceScope<'a>>,
+        choices: Rc<BranchChoices<'a, 'input>>,
         math: bool,
     }
 
@@ -1970,7 +1976,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
 
     const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     enum Projection {
         Core,
         NotesParagraphs,
@@ -1987,6 +1993,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                 Self::NotesRuns => Self::RecoveredRuns,
                 other => other,
             }
+        }
+
+        fn is_recovered(self) -> bool {
+            matches!(self, Self::RecoveredParagraphs | Self::RecoveredRuns)
         }
 
         fn runs(self) -> Self {
@@ -2020,7 +2030,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
 
     fn equation_fragments<'a, 'input>(
         run: ScopedNode<'a, 'input>,
-    ) -> impl Iterator<Item = &'a str> {
+    ) -> impl Iterator<Item = &'a str> + use<'a, 'input> {
         // OMML run text in XML order is searchable without invoking the renderer.
         let mut pending = Vec::new();
         if is_equation(run.node) {
@@ -2083,9 +2093,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         run.node.has_tag_name("br") && is_a_ns(run.node.tag_name().namespace())
     }
 
-    fn plain_branch_content<'a>(
-        branch: roxmltree::Node<'a, '_>,
+    fn plain_branch_content<'a, 'input>(
+        branch: roxmltree::Node<'a, 'input>,
         scope: &Rc<DomMceScope<'a>>,
+        choices: &Rc<BranchChoices<'a, 'input>>,
         level: Projection,
     ) -> PlainContent {
         let mut paragraphs = 0;
@@ -2094,6 +2105,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             ScopedNode {
                 node: branch,
                 scope: derive_scope(branch, scope),
+                choices: choices.clone(),
                 math: false,
             },
             level,
@@ -2116,14 +2128,15 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     fn select_notes_branch<'a, 'input>(
         node: roxmltree::Node<'a, 'input>,
         scope: &Rc<DomMceScope<'a>>,
+        choices: &Rc<BranchChoices<'a, 'input>>,
         level: Projection,
-    ) -> Option<(roxmltree::Node<'a, 'input>, Projection)> {
+    ) -> Option<NotesBranch<'a, 'input>> {
         let plain = select_alternate_content(node, &understands);
         let content = match plain {
-            Some(branch) if branch.has_tag_name((MCE_NS, "Choice")) => {
+            Some(branch) if !level.is_recovered() && branch.has_tag_name((MCE_NS, "Choice")) => {
                 return Some((branch, level));
             }
-            Some(branch) => plain_branch_content(branch, scope, level),
+            Some(branch) => plain_branch_content(branch, scope, choices, level),
             None => PlainContent::Empty,
         };
         if content == PlainContent::Text {
@@ -2140,6 +2153,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                         ScopedNode {
                             node: *branch,
                             scope: derive_scope(*branch, scope),
+                            choices: choices.clone(),
                             math: true,
                         },
                         level,
@@ -2161,6 +2175,23 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             .or_else(|| plain.map(|branch| (branch, level)))
     }
 
+    fn notes_branch<'a, 'input>(
+        node: roxmltree::Node<'a, 'input>,
+        scope: &Rc<DomMceScope<'a>>,
+        choices: &Rc<BranchChoices<'a, 'input>>,
+        level: Projection,
+    ) -> Option<NotesBranch<'a, 'input>> {
+        // An enclosing probe and subsequent emission visit the same nested
+        // choice. Its declaration-site scope is fixed by its XML ancestors.
+        let key = (node.id(), level);
+        if let Some(cached) = choices.borrow().get(&key).copied() {
+            return cached;
+        }
+        let selected = select_notes_branch(node, scope, choices, level);
+        choices.borrow_mut().insert(key, selected);
+        selected
+    }
+
     // ECMA-376 Part 3 §§9.3–9.4. Substitute retained children in place,
     // restoring the parent's scope when traversal resumes at a sibling.
     fn children<'a, 'input>(
@@ -2172,6 +2203,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         } else {
             projection
         };
+        let choices = parent.choices;
         let mut pending = vec![(parent.node.children(), parent.scope, projection)];
         std::iter::from_fn(move || loop {
             let (siblings, inherited, projection) = pending.last_mut()?;
@@ -2188,20 +2220,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                 let branch = match projection {
                     Projection::Core => select_alternate_content(node, &understands)
                         .map(|branch| (branch, projection)),
-                    Projection::NotesParagraphs | Projection::NotesRuns => {
-                        select_notes_branch(node, &scope, projection)
-                    }
-                    Projection::RecoveredParagraphs | Projection::RecoveredRuns => {
-                        // Recovery applies to equations, while ordinary text
-                        // alternatives retain priority at each nested choice.
-                        select_alternate_content(node, &understands)
-                            .filter(|branch| {
-                                plain_branch_content(*branch, &scope, projection)
-                                    == PlainContent::Text
-                            })
-                            .or_else(|| select_alternate_content(node, &understands_math))
-                            .map(|branch| (branch, projection))
-                    }
+                    Projection::NotesParagraphs
+                    | Projection::NotesRuns
+                    | Projection::RecoveredParagraphs
+                    | Projection::RecoveredRuns => notes_branch(node, &scope, &choices, projection),
                     Projection::Math => select_alternate_content(node, &understands_math)
                         .map(|branch| (branch, projection)),
                 };
@@ -2229,10 +2251,8 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             return Some(ScopedNode {
                 node,
                 scope,
-                math: matches!(
-                    projection,
-                    Projection::RecoveredParagraphs | Projection::RecoveredRuns
-                ),
+                choices: choices.clone(),
+                math: projection.is_recovered(),
             });
         })
     }
@@ -2279,6 +2299,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     let root = ScopedNode {
         node: root,
         scope: derive_scope(root, &DomMceScope::root()),
+        choices: Rc::default(),
         math: false,
     };
     let tree = p_child(p_child(root, "cSld")?, "spTree")?;
@@ -13781,6 +13802,38 @@ mod tests {
                 </mc:AlternateContent>"#
             );
             assert_eq!(read_notes_runs(&runs).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn speaker_notes_keep_breaks_beside_recovered_equations() {
+        for (equation_text, expected) in [("", "Before 𝑥\nafter"), ("y ", "Before 𝑥y after")]
+        {
+            let break_or_equation = format!(
+                r#"<mc:AlternateContent>
+                  <mc:Choice Requires="a14">
+                    <a14:m><m:oMath><m:r><m:t>{equation_text}</m:t></m:r></m:oMath></a14:m>
+                  </mc:Choice>
+                  <mc:Fallback><a:br/></mc:Fallback>
+                </mc:AlternateContent>"#
+            );
+            let namespaces = r#"xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+                xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
+            let equation = "<a14:m><m:oMath><m:r><m:t>𝑥</m:t></m:r></m:oMath></a14:m>";
+            let first_choice = format!("<mc:Choice Requires=\"a14\">{equation}");
+            let second_choice = break_or_equation.replacen(
+                "<mc:AlternateContent>",
+                &format!("<mc:AlternateContent {namespaces}>"),
+                1,
+            );
+            let separate = format!(
+                "<mc:AlternateContent {namespaces}>{first_choice}</mc:Choice></mc:AlternateContent>{second_choice}"
+            );
+            let nested = format!(
+                "<mc:AlternateContent {namespaces}>{first_choice}{break_or_equation}</mc:Choice></mc:AlternateContent>"
+            );
+            assert_eq!(read_notes_runs(&separate).as_deref(), Some(expected));
+            assert_eq!(read_notes_runs(&nested).as_deref(), Some(expected));
         }
     }
 
