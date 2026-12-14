@@ -2101,6 +2101,8 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
 
         // Keep the authored fallback when it has text. Otherwise recover OMML
         // from the supported equation choice, including for picture fallbacks.
+        // When there is no outer fallback, a recovered choice can also supply
+        // ordinary text from a nested alternative.
         select_alternate_content(node, &understands_math)
             .filter(|branch| {
                 branch.has_tag_name((MCE_NS, "Choice"))
@@ -2112,7 +2114,15 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                         },
                         level,
                         level.recovered(),
-                        |run| equation_fragments(run).any(|text| !text.trim().is_empty()),
+                        |run| {
+                            if plain.is_none()
+                                && drawing_run_text(run.clone())
+                                    .is_some_and(|text| !text.trim().is_empty())
+                            {
+                                return true;
+                            }
+                            equation_fragments(run).any(|text| !text.trim().is_empty())
+                        },
                     )
             })
             // Carry the exact recovery projection through the selected subtree.
@@ -13684,6 +13694,29 @@ mod tests {
           <mc:Fallback><a:br/></mc:Fallback>
         </mc:AlternateContent>"#;
         assert_eq!(read_notes_runs(runs).as_deref(), Some("Before 𝑥 after"));
+    }
+
+    #[test]
+    fn speaker_notes_use_nested_text_when_outer_fallback_is_absent() {
+        for (outer_fallback, expected) in [
+            ("", "Before variable after"),
+            ("<mc:Fallback><a:br/></mc:Fallback>", "Before \nafter"),
+        ] {
+            let runs = format!(
+                r#"<mc:AlternateContent
+                    xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+                    xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+                  <mc:Choice Requires="a14"><mc:AlternateContent>
+                    <mc:Choice Requires="a14">
+                      <a14:m><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></a14:m>
+                    </mc:Choice>
+                    <mc:Fallback><a:r><a:t>variable </a:t></a:r></mc:Fallback>
+                  </mc:AlternateContent></mc:Choice>
+                  {outer_fallback}
+                </mc:AlternateContent>"#
+            );
+            assert_eq!(read_notes_runs(&runs).as_deref(), Some(expected));
+        }
     }
 
     #[test]
