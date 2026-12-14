@@ -2143,32 +2143,36 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             return plain.map(|branch| (branch, level));
         }
 
-        // Recover OMML from a supported equation choice when its outer fallback
-        // has no text. A nested text alternative can also replace an empty
-        // outer fallback, while an explicit break retains its existing priority.
+        // A nonblank equation can replace a fallback without text. When the
+        // outer fallback emits nothing, nested text and breaks also qualify.
         select_alternate_content(node, &understands_math)
             .filter(|branch| {
-                branch.has_tag_name((MCE_NS, "Choice"))
-                    && branch_has_run(
-                        ScopedNode {
-                            node: *branch,
-                            scope: derive_scope(*branch, scope),
-                            choices: choices.clone(),
-                            math: true,
-                        },
-                        level,
-                        level.recovered(),
-                        || {},
-                        |run| {
-                            if content == PlainContent::Empty
-                                && drawing_run_text(run.clone())
-                                    .is_some_and(|text| !text.trim().is_empty())
-                            {
-                                return true;
-                            }
-                            equation_fragments(run).any(|text| !text.trim().is_empty())
-                        },
-                    )
+                if !branch.has_tag_name((MCE_NS, "Choice")) {
+                    return false;
+                }
+                let mut paragraphs = 0;
+                let contributes = branch_has_run(
+                    ScopedNode {
+                        node: *branch,
+                        scope: derive_scope(*branch, scope),
+                        choices: choices.clone(),
+                        math: true,
+                    },
+                    level,
+                    level.recovered(),
+                    || paragraphs += 1,
+                    |run| {
+                        if content == PlainContent::Empty
+                            && (is_break(&run)
+                                || drawing_run_text(run.clone())
+                                    .is_some_and(|text| !text.trim().is_empty()))
+                        {
+                            return true;
+                        }
+                        equation_fragments(run).any(|text| !text.trim().is_empty())
+                    },
+                );
+                contributes || (content == PlainContent::Empty && paragraphs > 1)
             })
             // Carry the exact recovery projection through the selected subtree.
             .map(|branch| (branch, level.recovered()))
@@ -13807,8 +13811,12 @@ mod tests {
 
     #[test]
     fn speaker_notes_keep_breaks_beside_recovered_equations() {
-        for (equation_text, expected) in [("", "Before 𝑥\nafter"), ("y ", "Before 𝑥y after")]
-        {
+        let math = "<a14:m><m:oMath><m:r><m:t>𝑥</m:t></m:r></m:oMath></a14:m>";
+        for (equation, equation_text, expected) in [
+            (math, "", "Before 𝑥\nafter"),
+            (math, "y ", "Before 𝑥y after"),
+            ("", "", "Before \nafter"),
+        ] {
             let break_or_equation = format!(
                 r#"<mc:AlternateContent>
                   <mc:Choice Requires="a14">
@@ -13819,7 +13827,6 @@ mod tests {
             );
             let namespaces = r#"xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
                 xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#;
-            let equation = "<a14:m><m:oMath><m:r><m:t>𝑥</m:t></m:r></m:oMath></a14:m>";
             let first_choice = format!("<mc:Choice Requires=\"a14\">{equation}");
             let second_choice = break_or_equation.replacen(
                 "<mc:AlternateContent>",
