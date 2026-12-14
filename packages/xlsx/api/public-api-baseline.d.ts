@@ -2259,6 +2259,8 @@ export interface ShapeText {
     spcFirstLastPara?: boolean;
     anchor: string;
     wrap: string;
+    clipTextHorizontally?: boolean;
+    clipTextVertically?: boolean;
     autoFit?: string;
     fontScale?: number | null;
     lnSpcReduction?: number | null;

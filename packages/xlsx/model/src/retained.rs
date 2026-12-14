@@ -626,6 +626,8 @@ retained_struct!(ShapeText {
     spc_first_last_para,
     anchor,
     wrap,
+    clip_text_horizontally,
+    clip_text_vertically,
     auto_fit,
     font_scale,
     ln_spc_reduction,
@@ -657,7 +659,14 @@ impl RetainedBytes for ShapeTextRun {
                 .saturating_add(size.heap_bytes())
                 .saturating_add(spacing.heap_bytes())
                 .saturating_add(color.heap_bytes())
-                .saturating_add(font_face.heap_bytes())
+                // Conservatively charge the shared allocation per retained run.
+                // Account for the two reference counts and alignment as well
+                // as the UTF-8 payload. This does not change the JSON limit.
+                .saturating_add(font_face.as_ref().map_or(0, |face| {
+                    (face.len().div_ceil(std::mem::size_of::<usize>()) as u64)
+                        .saturating_add(2)
+                        .saturating_mul(std::mem::size_of::<usize>() as u64)
+                }))
                 .saturating_add(font_face_ea.heap_bytes())
                 .saturating_add(font_face_cs.heap_bytes())
                 .saturating_add(font_face_sym.heap_bytes()),

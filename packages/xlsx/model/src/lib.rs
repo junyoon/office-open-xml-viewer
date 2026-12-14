@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 mod retained;
 pub mod style_presets;
@@ -1146,6 +1147,11 @@ pub struct ShapeText {
     /// `<a:bodyPr@wrap>` — `square` (default = wrap to shape width),
     /// `none` (no wrap).
     pub wrap: String,
+    /// Explicit `<a:bodyPr>` overflow clipping for each text-box axis.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clip_text_horizontally: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clip_text_vertically: bool,
     /// `<a:bodyPr>` autofit child (ECMA-376 §21.1.2.1.1-.3): `sp`
     /// (`spAutoFit`), `norm` (`normAutofit`), or `none` (`noAutofit`/absent).
     /// Always emitted (default `none`), mirroring the pptx `TextBody.autoFit`.
@@ -1257,8 +1263,9 @@ pub enum ShapeTextRun {
         spacing: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         color: Option<String>,
+        // Inherited Latin names share storage across runs. Serialized as a string.
         #[serde(skip_serializing_if = "Option::is_none")]
-        font_face: Option<String>,
+        font_face: Option<Arc<str>>,
         /// East-Asian typeface (`<a:ea@typeface>`, ECMA-376 §21.1.2.3.1). The
         /// common encoding for Japanese shape text sets Meiryo here while
         /// leaving `<a:latin>` default. The renderer floors the line box by

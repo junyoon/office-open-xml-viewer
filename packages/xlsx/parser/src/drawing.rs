@@ -15,7 +15,9 @@ use ooxml_common::drawing::{DrawingGroupSpec, DrawingGroupTransform, DrawingRect
 use ooxml_common::ns::{attr_ns, is_a_ns, is_xdr_ns, relationships};
 use ooxml_common::theme::ThemeFormatScheme;
 use ooxml_common::units::EMU_PER_PX_96DPI;
+use ooxml_common::xml_node::child;
 use std::collections::HashMap;
+use std::sync::Arc;
 // `Cursor` is only used to build in-memory archives in this module's tests; the
 // production archive type is `crate::XlsxZip`.
 #[cfg(test)]
@@ -1053,6 +1055,11 @@ pub(crate) fn parse_tx_body(
             .and_then(|bp| bp.attribute(name))
             .is_some_and(|v| v == "1" || v == "true")
     };
+    let clips = |axis| {
+        body_pr
+            .and_then(|bp| bp.attribute(axis))
+            .is_some_and(|value| value.trim_matches([' ', '\t', '\n', '\r']) == "clip")
+    };
     let anchor_ctr = body_bool("anchorCtr");
     let spc_first_last_para = body_bool("spcFirstLastPara");
     let vert = body.vert;
@@ -1069,16 +1076,58 @@ pub(crate) fn parse_tx_body(
     let auto_fit = body.auto_fit;
     let font_scale = body.font_scale;
     let ln_spc_reduction = body.ln_spc_reduction;
+    const LIST_LEVEL_TAGS: [&str; 9] = [
+        "lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr",
+        "lvl9pPr",
+    ];
+    let list_style = child(*tx_body, "lstStyle");
+    let default_latin =
+        |properties| child(child(properties, "defRPr")?, "latin")?.attribute("typeface");
+    let list_levels = LIST_LEVEL_TAGS.map(|tag| list_style.and_then(|style| child(style, tag)));
+    // A single authored list name can feed every run in several paragraphs.
+    // Allocate it once for its level before expanding the runs.
+    let list_faces =
+        list_levels.map(|properties| properties.and_then(default_latin).map(Arc::<str>::from));
     let mut paragraphs: Vec<ShapeParagraph> = Vec::new();
     for c in tx_body.children().filter(|n| n.is_element()) {
         match c.tag_name().name() {
             "bodyPr" => {}
             "p" => {
+                // ECMA-376 §21.1.2.3.2: defRPr supplies defaults for runs
+                // without their own value. The paragraph precedes its list style.
+                let paragraph_properties = child(c, "pPr");
+                let level = paragraph_properties
+                    .and_then(|properties| properties.attribute("lvl"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                // MS-OI29500 §2.1.1383 and §2.1.1388: Office ignores
+                // defPPr and inherits missing paragraph attributes from the
+                // corresponding list level.
+                let level_properties = list_levels.get(level).copied().flatten();
+                let paragraph_face = paragraph_properties.and_then(default_latin).map(Arc::from);
+                let inherited_face = paragraph_face
+                    .as_ref()
+                    .or_else(|| list_faces.get(level).and_then(Option::as_ref));
+                let paragraph_emu = |name| {
+                    [paragraph_properties, level_properties]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|p| p.attribute(name)?.trim().parse::<i64>().ok())
+                };
                 let mut align = String::from("l");
                 let mut rtl = false;
-                let mut mar_l: Option<i64> = None;
-                let mut mar_r: Option<i64> = None;
-                let mut indent: Option<i64> = None;
+                // Excel's worksheet text boxes use a half-inch left margin
+                // per zero-based list level when marL is absent. Read-only
+                // Excel exports confirm levels 1, 2, 3 and 9 and that an
+                // authored margin, including zero, replaces this default.
+                const EXCEL_LEVEL_MARGIN_STEP_EMU: i64 = 457_200;
+                let mar_l = paragraph_emu("marL").or_else(|| {
+                    (1..LIST_LEVEL_TAGS.len())
+                        .contains(&level)
+                        .then(|| level as i64 * EXCEL_LEVEL_MARGIN_STEP_EMU)
+                });
+                let mar_r = paragraph_emu("marR");
+                let indent = paragraph_emu("indent");
                 let mut def_tab_sz: Option<i64> = None;
                 let mut tab_stops: Vec<ShapeTabStop> = Vec::new();
                 let mut space_line: Option<SpaceLine> = None;
@@ -1097,13 +1146,6 @@ pub(crate) fn parse_tx_body(
                                 .attribute("rtl")
                                 .map(|v| v == "1" || v == "true")
                                 .unwrap_or(false);
-                            // ECMA-376 §21.1.2.2.7 (`CT_TextParagraphProperties`)
-                            // direct indent attributes (EMU). `indent` may be
-                            // negative (hanging). Direct-attribute-only — xlsx
-                            // text boxes have no lstStyle/level cascade.
-                            mar_l = pc.attribute("marL").and_then(|v| v.parse().ok());
-                            mar_r = pc.attribute("marR").and_then(|v| v.parse().ok());
-                            indent = pc.attribute("indent").and_then(|v| v.parse().ok());
                             def_tab_sz = pc.attribute("defTabSz").and_then(|v| v.parse().ok());
                             tab_stops = pc
                                 .children()
@@ -1154,7 +1196,7 @@ pub(crate) fn parse_tx_body(
                             let mut size: f64 = 0.0;
                             let mut spacing = None;
                             let mut color: Option<String> = None;
-                            let mut font_face: Option<String> = None;
+                            let mut font_face: Option<&str> = None;
                             // ECMA-376 §21.1.2.3.1 `<a:ea>` / `<a:cs>` typefaces.
                             // Parsed alongside `<a:latin>` so the renderer can
                             // floor the line box by a tabled East-Asian face
@@ -1185,8 +1227,7 @@ pub(crate) fn parse_tx_body(
                                                     color = parse_solid_fill(&rpc, theme_colors);
                                                 }
                                                 "latin" => {
-                                                    font_face =
-                                                        rpc.attribute("typeface").map(String::from);
+                                                    font_face = rpc.attribute("typeface");
                                                 }
                                                 "ea" => {
                                                     font_face_ea =
@@ -1220,7 +1261,9 @@ pub(crate) fn parse_tx_body(
                                     size,
                                     spacing,
                                     color,
-                                    font_face,
+                                    font_face: font_face
+                                        .map(Arc::from)
+                                        .or_else(|| inherited_face.cloned()),
                                     font_face_ea,
                                     font_face_cs,
                                     font_face_sym,
@@ -1268,6 +1311,8 @@ pub(crate) fn parse_tx_body(
             spc_first_last_para,
             anchor,
             wrap,
+            clip_text_horizontally: clips("horzOverflow"),
+            clip_text_vertically: clips("vertOverflow"),
             auto_fit,
             font_scale,
             ln_spc_reduction,
@@ -1326,6 +1371,7 @@ pub(crate) fn collect_shapes(
     transform: DrawingGroupTransform,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
     rid_urls: &HashMap<String, String>,
     out: &mut Vec<ShapeInfo>,
     depth: DepthGuard,
@@ -1388,6 +1434,7 @@ pub(crate) fn collect_shapes(
                 child_transform,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 out,
                 child_depth,
@@ -1474,7 +1521,7 @@ pub(crate) fn collect_shapes(
 
             // <xdr:style> drives fallbacks: <a:fillRef> supplies a fill when
             // <xdr:spPr> didn't, and <a:fontRef> supplies the run-default text
-            // color (ECMA-376 §20.5.2.30 `<xdr:style>`). Real-world text boxes
+            // face and color (ECMA-376 §20.5.2.30 `<xdr:style>`). Real-world text boxes
             // saved by Excel often leave `<xdr:spPr>` without `<a:solidFill>`
             // and rely on the style's fillRef + fontRef pair (e.g. accent1
             // background + lt1 white text). We resolve scheme colors here
@@ -1489,13 +1536,18 @@ pub(crate) fn collect_shapes(
                         .find(|n| n.is_element() && n.tag_name().name() == "fillRef")
                 })
                 .and_then(|n| resolve_xlsx_fill_ref(n, theme_colors, theme_format_scheme));
-            let style_text_color = style_node
+            let font_ref = style_node
                 .as_ref()
                 .and_then(|s| {
                     s.children()
                         .find(|n| n.is_element() && n.tag_name().name() == "fontRef")
-                })
-                .and_then(|n| parse_solid_fill(&n, theme_colors));
+                });
+            let style_text_color = font_ref.and_then(|n| parse_solid_fill(&n, theme_colors));
+            let style_latin_face = match font_ref.and_then(|n| n.attribute("idx")) {
+                Some("major") => theme_fonts.0,
+                Some("minor") => theme_fonts.1,
+                _ => None,
+            };
             if !has_direct_fill && !has_no_fill {
                 fill = style_fill;
             }
@@ -1543,16 +1595,29 @@ pub(crate) fn collect_shapes(
                 .children()
                 .find(|n| n.is_element() && n.tag_name().name() == "txBody")
                 .and_then(|tb| parse_tx_body(&tb, theme_colors));
-            if let (Some(t), Some(default_color)) = (text.as_mut(), style_text_color) {
-                for p in t.paragraphs.iter_mut() {
-                    for r in p.runs.iter_mut() {
-                        match r {
-                            ShapeTextRun::Text { color, .. } | ShapeTextRun::Math { color, .. } => {
-                                if color.is_none() {
-                                    *color = Some(default_color.clone());
+            if let Some(body) = &mut text {
+                for paragraph in &mut body.paragraphs {
+                    for run in &mut paragraph.runs {
+                        let color = match run {
+                            ShapeTextRun::Text { font_face, color, .. } => {
+                                // Run and paragraph Latin faces win over the shape's fontRef.
+                                // Theme tokens name their collection independently of fontRef.
+                                let theme_face = match font_face.as_deref() {
+                                    Some("+mj-lt") => theme_fonts.0,
+                                    Some("+mn-lt") => theme_fonts.1,
+                                    None => style_latin_face,
+                                    _ => None,
+                                };
+                                if let Some(face) = theme_face {
+                                    *font_face = Some(Arc::clone(face));
                                 }
+                                color
                             }
-                            ShapeTextRun::Break => {}
+                            ShapeTextRun::Math { color, .. } => color,
+                            ShapeTextRun::Break => continue,
+                        };
+                        if color.is_none() {
+                            *color = style_text_color.clone();
                         }
                     }
                 }
@@ -1731,7 +1796,13 @@ pub(crate) fn parse_shape_anchors(
     let Ok(doc) = parse_guarded(drawing_xml) else {
         return Vec::new();
     };
-    parse_shape_doc_anchors(&doc, theme_colors, theme_format_scheme, rid_urls)
+    parse_shape_doc_anchors(
+        &doc,
+        theme_colors,
+        theme_format_scheme,
+        (None, None),
+        rid_urls,
+    )
 }
 
 /// [`parse_shape_anchors`] over an already parsed drawing part.
@@ -1739,6 +1810,7 @@ fn parse_shape_doc_anchors(
     doc: &roxmltree::Document<'_>,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
     rid_urls: &HashMap<String, String>,
 ) -> Vec<ShapeAnchor> {
     let mut anchors: Vec<ShapeAnchor> = Vec::new();
@@ -1893,6 +1965,7 @@ fn parse_shape_doc_anchors(
                 root_transform,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 &mut shapes,
                 DepthGuard::root(),
@@ -1964,6 +2037,7 @@ fn parse_shape_doc_anchors(
                 DrawingGroupTransform::IDENTITY,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 rid_urls,
                 &mut shapes,
                 DepthGuard::root(),
@@ -2014,6 +2088,7 @@ pub(crate) fn load_sheet_shape_groups(
     drawings: &[ParsedSheetDrawing<'_>],
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
 ) -> Vec<ShapeAnchor> {
     let mut all: Vec<ShapeAnchor> = Vec::new();
     for drawing in drawings {
@@ -2026,6 +2101,7 @@ pub(crate) fn load_sheet_shape_groups(
                 doc,
                 theme_colors,
                 theme_format_scheme,
+                theme_fonts,
                 &rid_urls,
             ));
         }
@@ -2838,6 +2914,86 @@ mod math_tests {
         );
     }
 
+    #[test]
+    fn shape_text_shares_inherited_latin_faces() {
+        let paragraph_face = "Paragraph".repeat(2048);
+        let list_face = "List".repeat(2048);
+        let theme_face = "Theme".repeat(2048);
+        let run = "<a:r><a:t>x</a:t></a:r>";
+        let explicit_theme_run =
+            "<a:r><a:rPr><a:latin typeface=\"+mn-lt\"/></a:rPr><a:t>x</a:t></a:r>";
+        let shape = format!(
+            r#"<xdr:oneCellAnchor>
+              <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+              <xdr:ext cx="914400" cy="914400"/>
+              <xdr:sp>
+                <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr>
+                <xdr:style><a:fontRef idx="minor"/></xdr:style>
+                <xdr:txBody>
+                  <a:lstStyle><a:lvl2pPr><a:defRPr><a:latin typeface="{list_face}"/></a:defRPr></a:lvl2pPr></a:lstStyle>
+                  <a:p><a:pPr><a:defRPr><a:latin typeface="{paragraph_face}"/></a:defRPr></a:pPr>{run}{run}</a:p>
+                  <a:p><a:pPr lvl="1"/>{run}</a:p>
+                  <a:p><a:pPr lvl="1"/>{run}</a:p>
+                  <a:p>{run}{explicit_theme_run}</a:p>
+                </xdr:txBody>
+              </xdr:sp>
+            </xdr:oneCellAnchor>"#,
+        );
+        let xml = format!("<xdr:wsDr {NS}>{shape}{shape}</xdr:wsDr>");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let shapes = parse_shape_doc_anchors(
+            &doc,
+            &[],
+            &ThemeFormatScheme::default(),
+            (None, Some(&Arc::from(theme_face.as_str()))),
+            &HashMap::new(),
+        );
+        let first = &shapes[0].shapes[0].text.as_ref().unwrap().paragraphs;
+        let second = &shapes[1].shapes[0].text.as_ref().unwrap().paragraphs;
+        fn latin_face(run: &ShapeTextRun) -> &str {
+            let ShapeTextRun::Text { font_face, .. } = run else {
+                panic!("expected a text run");
+            };
+            font_face.as_deref().unwrap()
+        }
+        let face_pairs = [
+            (&first[0].runs[0], &first[0].runs[1], paragraph_face.as_str()),
+            (&first[1].runs[0], &first[2].runs[0], list_face.as_str()),
+            (&first[3].runs[0], &first[3].runs[1], theme_face.as_str()),
+            (&first[3].runs[0], &second[3].runs[0], theme_face.as_str()),
+        ];
+        for (a, b, expected) in face_pairs {
+            let (a, b) = (latin_face(a), latin_face(b));
+            assert_eq!((a, b), (expected, expected));
+            assert!(
+                std::ptr::eq(a, b),
+                "expanded runs must share their inherited font bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_list_level_supplies_default_left_margin() {
+        let xml = format!(
+            r#"<xdr:txBody {NS}><a:lstStyle><a:lvl3pPr indent="0"/></a:lstStyle>
+              <a:p><a:r><a:t>Level one</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="1"/><a:r><a:t>Level two</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="2"/><a:r><a:t>Level three</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="8"/><a:r><a:t>Level nine</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="1" marL="0"/><a:r><a:t>Direct zero</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="9"/><a:r><a:t>Invalid level</a:t></a:r></a:p>
+            </xdr:txBody>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let text = parse_tx_body(&doc.root_element(), &[]).expect("txBody parses");
+        let margins: Vec<_> = text.paragraphs.iter().map(|p| p.mar_l).collect();
+        assert_eq!(
+            margins,
+            [None, Some(457200), Some(914400), Some(3657600), Some(0), None]
+        );
+        assert_eq!(text.paragraphs[2].indent, Some(0));
+    }
+
     /// CT_TextParagraphProperties carries explicit tab geometry to the shared
     /// DrawingML line breaker. A dropped stop would fall back to the 1-inch grid.
     #[test]
@@ -2896,6 +3052,33 @@ mod math_tests {
             vt.get("lnSpcReduction").is_none(),
             "lnSpcReduction omitted when unset"
         );
+    }
+
+    #[test]
+    fn shape_text_preserves_explicit_clip_on_each_axis() {
+        for (attrs, horizontal, vertical) in [
+            (r#"horzOverflow="clip" vertOverflow="clip""#, true, true),
+            (r#"horzOverflow="clip" vertOverflow="overflow""#, true, false),
+            (r#"vertOverflow="clip""#, false, true),
+            ("", false, false),
+        ] {
+            let xml = format!(
+                r#"<xdr:txBody {NS}><a:bodyPr wrap="square" {attrs}/>
+                <a:p><a:r><a:t>Sample header</a:t></a:r></a:p></xdr:txBody>"#
+            );
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let shape = parse_tx_body(&doc.root_element(), &[]).unwrap();
+            let value = serde_json::to_value(shape).unwrap();
+            assert_eq!(value["wrap"], "square");
+            assert_eq!(
+                value.get("clipTextHorizontally").and_then(|v| v.as_bool()),
+                horizontal.then_some(true)
+            );
+            assert_eq!(
+                value.get("clipTextVertically").and_then(|v| v.as_bool()),
+                vertical.then_some(true)
+            );
+        }
     }
 
     #[test]
@@ -5383,6 +5566,7 @@ mod group_transform_contract_tests {
             }),
             &[],
             &ThemeFormatScheme::default(),
+            (None, None),
             &HashMap::new(),
             &mut shapes,
             DepthGuard::root(),

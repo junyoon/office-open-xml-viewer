@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 use ooxml_common::depth::parse_guarded;
@@ -408,7 +409,7 @@ struct WorkbookShared {
     theme_chart_images: Rc<ooxml_common::chart::ChartImageRelationships>,
     /// Workbook theme `(majorFont.latin, minorFont.latin)` Latin faces
     /// (§20.1.4.2). Chart-text fallback font (CH10).
-    theme_fonts: (Option<String>, Option<String>),
+    theme_fonts: (Option<Arc<str>>, Option<Arc<str>>),
     theme_japanese_fonts: (Option<String>, Option<String>),
     /// Lightweight style projections used while materializing sheets. Full
     /// workbook styles stay owned by the full-parse path instead of being
@@ -538,7 +539,7 @@ impl WorkbookShared {
         let theme_colors: Rc<[String]> = theme.colors.into();
         let theme_format_scheme = Rc::new(theme.format_scheme);
         let theme_format_scheme_present = theme.format_scheme_present;
-        let theme_fonts = theme.fonts;
+        let theme_fonts = (theme.fonts.0.map(Arc::from), theme.fonts.1.map(Arc::from));
         let theme_japanese_fonts = theme.japanese_fonts;
         let theme_chart_images = Rc::new(theme.chart_images);
         let ((default_font, normal_font_size), normal_font_color, chart_number_formats, styles) =
@@ -910,6 +911,10 @@ fn finalize_projected_sheet_reusing(
         }
     };
     let defined_names = parse_defined_names_for_sheet(&wb_doc, sheet_index);
+    let theme_fonts = (
+        shared.theme_fonts.0.as_deref(),
+        shared.theme_fonts.1.as_deref(),
+    );
     let mut saw_chart_frame = false;
     let reused_charts = reuse
         .as_mut()
@@ -937,10 +942,7 @@ fn finalize_projected_sheet_reusing(
                     session: &mut reference_session,
                 }),
                 theme_colors,
-                (
-                    shared.theme_fonts.0.as_deref(),
-                    shared.theme_fonts.1.as_deref(),
-                ),
+                theme_fonts,
                 shared
                     .theme_format_scheme_present
                     .then_some(shared.theme_format_scheme.as_ref()),
@@ -953,6 +955,7 @@ fn finalize_projected_sheet_reusing(
                     drawings,
                     theme_colors,
                     shared.theme_format_scheme.as_ref(),
+                    (shared.theme_fonts.0.as_ref(), shared.theme_fonts.1.as_ref()),
                 ));
             }
         });
@@ -7062,6 +7065,83 @@ mod workbook_theme_tests {
             theme.format_scheme.lookup_fill_ref(1),
             ooxml_common::theme::StyleMatrixLookup::Entry(_)
         ));
+    }
+
+    #[test]
+    fn shape_font_ref_resolves_after_authored_latin_faces() {
+        let entries = [
+            ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="sheet"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="theme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#),
+            ("xl/theme/theme1.xml", r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Theme Major"/></a:majorFont><a:minorFont><a:latin typeface="Theme Minor"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#),
+            ("xl/worksheets/sheet1.xml", r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="drawing"/></worksheet>"#),
+            ("xl/worksheets/_rels/sheet1.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="drawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#),
+            ("xl/drawings/drawing1.xml", r#"
+                <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                    <xdr:oneCellAnchor>
+                        <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+                        <xdr:ext cx="914400" cy="914400"/>
+                        <xdr:sp>
+                            <xdr:nvSpPr><xdr:cNvPr id="1" name="Heading"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>
+                            <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
+                            <xdr:style><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></xdr:style>
+                            <xdr:txBody><a:bodyPr wrap="square" vertOverflow="clip"/><a:lstStyle>
+                                <a:defPPr><a:defRPr><a:latin typeface="Ignored Face"/></a:defRPr></a:defPPr>
+                                <a:lvl2pPr marL="457200" marR="91440" indent="12700"><a:defRPr><a:latin typeface="List Face"/></a:defRPr></a:lvl2pPr>
+                            </a:lstStyle><a:p>
+                                <a:r><a:rPr b="1" sz="1100"/><a:t>Project</a:t></a:r>
+                                <a:r><a:t> Updates</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t> A</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="+mj-lt"/></a:rPr><a:t> B</a:t></a:r>
+                            </a:p><a:p>
+                                <a:pPr lvl="1"><a:defRPr><a:latin typeface="+mj-lt"/></a:defRPr></a:pPr>
+                                <a:r><a:rPr sz="1100"/><a:t>Paragraph theme face</a:t></a:r>
+                                <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t>Direct face</a:t></a:r>
+                            </a:p><a:p>
+                                <a:pPr lvl="1" indent="0"><a:defRPr sz="1100"/></a:pPr>
+                                <a:r><a:t>List level face</a:t></a:r>
+                            </a:p></xdr:txBody>
+                        </xdr:sp>
+                        <xdr:clientData/>
+                    </xdr:oneCellAnchor>
+                </xdr:wsDr>"#),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, body) in entries {
+            zip.start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        crate::write_test_content_types(&mut zip);
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut archive = XlsxZip::new(Cursor::new(bytes)).unwrap();
+        let shared = WorkbookShared::load(&mut archive).unwrap();
+        let bytes = parse_sheet_with(&mut archive, &shared, 0, "Sheet1").unwrap();
+        let sheet: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let body = &sheet["shapeGroups"][0]["shapes"][0]["text"];
+        assert_eq!(body["clipTextVertically"], true);
+        let fonts: Vec<_> = body["paragraphs"][0]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|run| run["fontFace"].as_str())
+            .collect();
+        assert_eq!(
+            fonts,
+            [
+                Some("Theme Minor"),
+                Some("Theme Minor"),
+                Some("Explicit Face"),
+                Some("Theme Major"),
+            ]
+        );
+        assert_eq!(body["paragraphs"][1]["runs"][0]["fontFace"], "Theme Major");
+        assert_eq!(body["paragraphs"][1]["runs"][1]["fontFace"], "Explicit Face");
+        assert_eq!(body["paragraphs"][2]["runs"][0]["fontFace"], "List Face");
+        assert_eq!(body["paragraphs"][1]["marL"], 457200);
+        assert_eq!(body["paragraphs"][1]["marR"], 91440);
+        assert_eq!(body["paragraphs"][1]["indent"], 12700);
+        assert_eq!(body["paragraphs"][2]["marL"], 457200);
+        assert_eq!(body["paragraphs"][2]["indent"], 0);
     }
 
     #[test]

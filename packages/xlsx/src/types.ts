@@ -675,6 +675,9 @@ export interface ShapeText {
   anchor: string;
   /** `<a:bodyPr@wrap>` — `square` (wrap to width) | `none`. */
   wrap: string;
+  /** Explicit DrawingML overflow clipping in the inset text rectangle. */
+  clipTextHorizontally?: boolean;
+  clipTextVertically?: boolean;
   /** `<a:bodyPr>` autofit child — `'sp'` (`spAutoFit`), `'norm'` (`normAutofit`),
    *  or `'none'` (`noAutofit`/absent). ECMA-376 §21.1.2.1.1-.3. Always present
    *  (default `'none'`), mirroring the core `TextBody.autoFit`. */
