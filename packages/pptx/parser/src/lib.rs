@@ -2070,12 +2070,24 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         }
     }
 
-    fn branch_has_text<'a>(
+    #[derive(PartialEq, Eq)]
+    enum PlainContent {
+        Empty,
+        Break,
+        Text,
+    }
+
+    fn is_break(run: &ScopedNode<'_, '_>) -> bool {
+        run.node.has_tag_name("br") && is_a_ns(run.node.tag_name().namespace())
+    }
+
+    fn plain_branch_content<'a>(
         branch: roxmltree::Node<'a, '_>,
         scope: &Rc<DomMceScope<'a>>,
         level: Projection,
-    ) -> bool {
-        branch_has_run(
+    ) -> PlainContent {
+        let mut has_break = false;
+        let has_text = branch_has_run(
             ScopedNode {
                 node: branch,
                 scope: derive_scope(branch, scope),
@@ -2083,8 +2095,18 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             },
             level,
             Projection::Core,
-            |run| drawing_run_text(run).is_some_and(|text| !text.trim().is_empty()),
-        )
+            |run| {
+                has_break |= is_break(&run);
+                drawing_run_text(run).is_some_and(|text| !text.trim().is_empty())
+            },
+        );
+        if has_text {
+            PlainContent::Text
+        } else if has_break {
+            PlainContent::Break
+        } else {
+            PlainContent::Empty
+        }
     }
 
     fn select_notes_branch<'a, 'input>(
@@ -2093,16 +2115,20 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         level: Projection,
     ) -> Option<(roxmltree::Node<'a, 'input>, Projection)> {
         let plain = select_alternate_content(node, &understands);
-        if plain.is_some_and(|branch| {
-            branch.has_tag_name((MCE_NS, "Choice")) || branch_has_text(branch, scope, level)
-        }) {
+        let content = match plain {
+            Some(branch) if branch.has_tag_name((MCE_NS, "Choice")) => {
+                return Some((branch, level));
+            }
+            Some(branch) => plain_branch_content(branch, scope, level),
+            None => PlainContent::Empty,
+        };
+        if content == PlainContent::Text {
             return plain.map(|branch| (branch, level));
         }
 
-        // Keep the authored fallback when it has text. Otherwise recover OMML
-        // from the supported equation choice, including for picture fallbacks.
-        // When there is no outer fallback, a recovered choice can also supply
-        // ordinary text from a nested alternative.
+        // Recover OMML from a supported equation choice when its outer fallback
+        // has no text. A nested text alternative can also replace an empty
+        // outer fallback, while an explicit break retains its existing priority.
         select_alternate_content(node, &understands_math)
             .filter(|branch| {
                 branch.has_tag_name((MCE_NS, "Choice"))
@@ -2115,7 +2141,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                         level,
                         level.recovered(),
                         |run| {
-                            if plain.is_none()
+                            if content == PlainContent::Empty
                                 && drawing_run_text(run.clone())
                                     .is_some_and(|text| !text.trim().is_empty())
                             {
@@ -2164,7 +2190,10 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                         // Recovery applies to equations, while ordinary text
                         // alternatives retain priority at each nested choice.
                         select_alternate_content(node, &understands)
-                            .filter(|branch| branch_has_text(*branch, &scope, projection))
+                            .filter(|branch| {
+                                plain_branch_content(*branch, &scope, projection)
+                                    == PlainContent::Text
+                            })
                             .or_else(|| select_alternate_content(node, &understands_math))
                             .map(|branch| (branch, projection))
                     }
@@ -2258,7 +2287,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             buf.push('\n');
         }
         for run in children(paragraph, Projection::NotesRuns) {
-            if run.node.has_tag_name("br") && is_a_ns(run.node.tag_name().namespace()) {
+            if is_break(&run) {
                 buf.push('\n');
             } else if let Some(text) = drawing_run_text(run.clone()) {
                 buf.push_str(text);
@@ -13697,10 +13726,23 @@ mod tests {
     }
 
     #[test]
-    fn speaker_notes_use_nested_text_when_outer_fallback_is_absent() {
+    fn speaker_notes_use_nested_text_when_outer_fallback_is_empty() {
         for (outer_fallback, expected) in [
             ("", "Before variable after"),
+            ("<mc:Fallback/>", "Before variable after"),
+            (
+                "<mc:Fallback><a:r><a:t/></a:r></mc:Fallback>",
+                "Before variable after",
+            ),
+            (
+                "<mc:Fallback><a:r><a:t> </a:t></a:r></mc:Fallback>",
+                "Before variable after",
+            ),
             ("<mc:Fallback><a:br/></mc:Fallback>", "Before \nafter"),
+            (
+                "<mc:Fallback><a:r><a:t>outer </a:t></a:r></mc:Fallback>",
+                "Before outer after",
+            ),
         ] {
             let runs = format!(
                 r#"<mc:AlternateContent
