@@ -2093,7 +2093,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         run.node.has_tag_name("br") && is_a_ns(run.node.tag_name().namespace())
     }
 
-    fn plain_branch_content<'a, 'input>(
+    fn notes_branch_content<'a, 'input>(
         branch: roxmltree::Node<'a, 'input>,
         scope: &Rc<DomMceScope<'a>>,
         choices: &Rc<BranchChoices<'a, 'input>>,
@@ -2109,11 +2109,14 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                 math: false,
             },
             level,
-            Projection::Core,
+            level,
             || paragraphs += 1,
             |run| {
                 has_break |= is_break(&run);
-                drawing_run_text(run).is_some_and(|text| !text.trim().is_empty())
+                match drawing_run_text(run.clone()) {
+                    Some(text) => !text.trim().is_empty(),
+                    None => equation_fragments(run).any(|text| !text.trim().is_empty()),
+                }
             },
         );
         if has_text {
@@ -2136,7 +2139,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             Some(branch) if !level.is_recovered() && branch.has_tag_name((MCE_NS, "Choice")) => {
                 return Some((branch, level));
             }
-            Some(branch) => plain_branch_content(branch, scope, choices, level),
+            Some(branch) => notes_branch_content(branch, scope, choices, level),
             None => PlainContent::Empty,
         };
         if content == PlainContent::Text {
@@ -13842,6 +13845,27 @@ mod tests {
             assert_eq!(read_notes_runs(&separate).as_deref(), Some(expected));
             assert_eq!(read_notes_runs(&nested).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn speaker_notes_keep_equations_recovered_inside_a_fallback() {
+        let runs = r#"<mc:AlternateContent
+            xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+            xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+          <mc:Choice Requires="a14">
+            <mc:AlternateContent>
+              <mc:Choice Requires="a14"><a14:m/></mc:Choice>
+              <mc:Fallback><a:br/></mc:Fallback>
+            </mc:AlternateContent>
+          </mc:Choice>
+          <mc:Fallback><mc:AlternateContent>
+            <mc:Choice Requires="a14">
+              <a14:m><m:oMath><m:r><m:t>𝑥 </m:t></m:r></m:oMath></a14:m>
+            </mc:Choice>
+            <mc:Fallback/>
+          </mc:AlternateContent></mc:Fallback>
+        </mc:AlternateContent>"#;
+        assert_eq!(read_notes_runs(runs).as_deref(), Some("Before 𝑥 after"));
     }
 
     #[test]
