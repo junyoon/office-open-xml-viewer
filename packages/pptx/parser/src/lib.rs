@@ -1956,7 +1956,7 @@ fn load_notes_slide(
 fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     use ooxml_common::bounded_xml::{MceScope, MCE_NS};
     use ooxml_common::mce::{derive_scope, select_alternate_content};
-    use ooxml_common::ns::is_a_ns;
+    use ooxml_common::ns::{is_a_ns, is_m_ns};
     use std::rc::Rc;
 
     type ScopedNode<'a, 'input> = (roxmltree::Node<'a, 'input>, Rc<MceScope>);
@@ -1967,10 +1967,93 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         is_a_ns(Some(ns)) || is_p_ns(Some(ns))
     }
 
+    const A14_NS: &str = "http://schemas.microsoft.com/office/drawing/2010/main";
+
+    #[derive(Clone, Copy)]
+    enum Projection {
+        Core,
+        NotesRuns,
+        Math,
+    }
+
+    fn understands_math(ns: &str) -> bool {
+        understands(ns) || ns == A14_NS || is_m_ns(Some(ns))
+    }
+
+    fn drawing_run_text<'a>(run: ScopedNode<'a, '_>) -> Option<&'a str> {
+        let tag = run.0.tag_name();
+        if !is_a_ns(tag.namespace()) || !matches!(tag.name(), "r" | "fld") {
+            return None;
+        }
+        children(run, Projection::Core)
+            .find(|(n, _)| n.has_tag_name("t") && is_a_ns(n.tag_name().namespace()))
+            .and_then(|(n, _)| n.text())
+    }
+
+    fn is_equation(node: roxmltree::Node<'_, '_>) -> bool {
+        node.has_tag_name((A14_NS, "m"))
+            || (is_m_ns(node.tag_name().namespace())
+                && matches!(node.tag_name().name(), "oMath" | "oMathPara"))
+    }
+
+    fn equation_text(run: ScopedNode<'_, '_>) -> String {
+        if !is_equation(run.0) {
+            return String::new();
+        }
+
+        // OMML run text in XML order is searchable without invoking the renderer.
+        let mut text = String::new();
+        let mut pending = vec![children(run, Projection::Math)];
+        while let Some(siblings) = pending.last_mut() {
+            let Some(child) = siblings.next() else {
+                pending.pop();
+                continue;
+            };
+            let tag = child.0.tag_name();
+            if !is_m_ns(tag.namespace()) {
+                continue;
+            }
+            if tag.name() == "t" {
+                if let Some(value) = child.0.text() {
+                    text.push_str(value);
+                }
+            } else {
+                pending.push(children(child, Projection::Math));
+            }
+        }
+        text
+    }
+
+    fn select_notes_run_branch<'a, 'input>(
+        node: roxmltree::Node<'a, 'input>,
+        scope: &Rc<MceScope>,
+    ) -> Option<roxmltree::Node<'a, 'input>> {
+        let plain = select_alternate_content(node, &understands);
+        if plain.is_some_and(|branch| {
+            branch.has_tag_name((MCE_NS, "Choice"))
+                || children((branch, derive_scope(branch, scope)), Projection::Core)
+                    .filter_map(drawing_run_text)
+                    .any(|text| !text.trim().is_empty())
+        }) {
+            return plain;
+        }
+
+        // Keep the authored fallback when it has text. Otherwise recover OMML
+        // from the supported equation choice, including for picture fallbacks.
+        select_alternate_content(node, &understands_math)
+            .filter(|branch| {
+                branch.has_tag_name((MCE_NS, "Choice"))
+                    && children((*branch, derive_scope(*branch, scope)), Projection::Math)
+                        .any(|run| !equation_text(run).trim().is_empty())
+            })
+            .or(plain)
+    }
+
     // ECMA-376 Part 3 §§9.3–9.4. Substitute retained children in place,
     // restoring the parent's scope when traversal resumes at a sibling.
     fn children<'a, 'input>(
         (parent, inherited): ScopedNode<'a, 'input>,
+        projection: Projection,
     ) -> impl Iterator<Item = ScopedNode<'a, 'input>> {
         let mut pending = vec![(parent.children(), inherited)];
         std::iter::from_fn(move || loop {
@@ -1984,14 +2067,24 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             }
             let scope = derive_scope(node, inherited);
             if node.has_tag_name((MCE_NS, "AlternateContent")) {
-                if let Some(branch) = select_alternate_content(node, &understands) {
+                let branch = match projection {
+                    Projection::Core => select_alternate_content(node, &understands),
+                    Projection::NotesRuns => select_notes_run_branch(node, &scope),
+                    Projection::Math => select_alternate_content(node, &understands_math),
+                };
+                if let Some(branch) = branch {
                     pending.push((branch.children(), derive_scope(branch, &scope)));
                 }
                 continue;
             }
             let tag = node.tag_name();
             if let Some(ns) = tag.namespace() {
-                if ns != MCE_NS && !understands(ns) && scope.is_ignorable(ns) {
+                let understood = match projection {
+                    Projection::Core => understands(ns),
+                    Projection::NotesRuns => understands(ns) || is_equation(node),
+                    Projection::Math => understands_math(ns),
+                };
+                if ns != MCE_NS && !understood && scope.is_ignorable(ns) {
                     if scope.processes_content(ns, tag.name()) {
                         pending.push((node.children(), scope));
                     }
@@ -2006,7 +2099,8 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         parent: ScopedNode<'a, 'input>,
         name: &str,
     ) -> Option<ScopedNode<'a, 'input>> {
-        children(parent).find(|(n, _)| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
+        children(parent, Projection::Core)
+            .find(|(n, _)| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
     }
 
     if !root.has_tag_name("notes") || !is_p_ns(root.tag_name().namespace()) {
@@ -2014,7 +2108,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     }
     let root = (root, derive_scope(root, &MceScope::root()));
     let tree = p_child(p_child(root, "cSld")?, "spTree")?;
-    let shape = children(tree).find(|(n, scope)| {
+    let shape = children(tree, Projection::Core).find(|(n, scope)| {
         n.has_tag_name("sp")
             && is_p_ns(n.tag_name().namespace())
             && p_child((*n, scope.clone()), "nvSpPr")
@@ -2026,7 +2120,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     let body = p_child(shape, "txBody")?;
     let drawing = |(n, _): &ScopedNode<'_, '_>| is_a_ns(n.tag_name().namespace());
     let mut buf = String::new();
-    for (i, paragraph) in children(body)
+    for (i, paragraph) in children(body, Projection::Core)
         .filter(drawing)
         .filter(|(n, _)| n.has_tag_name("p"))
         .enumerate()
@@ -2034,18 +2128,13 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         if i > 0 {
             buf.push('\n');
         }
-        for run in children(paragraph).filter(drawing) {
-            match run.0.tag_name().name() {
-                "br" => buf.push('\n'),
-                "r" | "fld" => {
-                    if let Some((t, _)) = children(run)
-                        .filter(drawing)
-                        .find(|(n, _)| n.has_tag_name("t"))
-                    {
-                        buf.push_str(t.text().unwrap_or_default());
-                    }
-                }
-                _ => {}
+        for run in children(paragraph, Projection::NotesRuns) {
+            if run.0.has_tag_name("br") && is_a_ns(run.0.tag_name().namespace()) {
+                buf.push('\n');
+            } else if let Some(text) = drawing_run_text(run.clone()) {
+                buf.push_str(text);
+            } else {
+                buf.push_str(&equation_text(run));
             }
         }
     }
@@ -13360,6 +13449,37 @@ mod tests {
         assert_eq!(
             read_notes_runs(chart).as_deref(),
             Some("Before chart after")
+        );
+    }
+
+    #[test]
+    fn speaker_notes_recover_math_without_a_text_fallback() {
+        for fallback in [
+            "",
+            "<mc:Fallback><p:pic/></mc:Fallback>",
+            "<mc:Fallback><a:r><a:t>  </a:t></a:r></mc:Fallback>",
+        ] {
+            let runs = format!(
+                r#"<mc:AlternateContent
+                    xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+                    xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+                  <mc:Choice Requires="x a14"><a14:m><m:oMath><m:r><m:t>wrong</m:t></m:r></m:oMath></a14:m></mc:Choice>
+                  <mc:Choice Requires="a14"><x:wrap><a14:m><m:oMathPara><m:oMath>
+                    <m:r><m:t>𝑥+</m:t></m:r>
+                    <x:skip><m:r><m:t>wrong</m:t></m:r></x:skip>
+                    <m:r><m:t>1 </m:t></m:r>
+                  </m:oMath></m:oMathPara></a14:m></x:wrap></mc:Choice>
+                  {fallback}
+                </mc:AlternateContent>"#
+            );
+            assert_eq!(read_notes_runs(&runs).as_deref(), Some("Before 𝑥+1 after"));
+        }
+
+        let strict = r#"<m:oMath xmlns:m="http://purl.oclc.org/ooxml/officeDocument/math">
+            <m:r><m:t>strict </m:t></m:r></m:oMath>"#;
+        assert_eq!(
+            read_notes_runs(strict).as_deref(),
+            Some("Before strict after")
         );
     }
 
