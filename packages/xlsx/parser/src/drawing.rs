@@ -1110,9 +1110,16 @@ pub(crate) fn parse_tx_body(
                 };
                 let mut align = String::from("l");
                 let mut rtl = false;
-                // Some Excel shapes add an implicit level offset with no
-                // authored margin. Its default is not established here.
-                let mar_l = paragraph_emu("marL");
+                // Excel's worksheet text boxes use a half-inch left margin
+                // per zero-based list level when marL is absent. Read-only
+                // Excel exports confirm levels 1, 2, 3 and 9 and that an
+                // authored margin, including zero, replaces this default.
+                const EXCEL_LEVEL_MARGIN_STEP_EMU: i64 = 457_200;
+                let mar_l = paragraph_emu("marL").or_else(|| {
+                    (1..LIST_LEVEL_TAGS.len())
+                        .contains(&level)
+                        .then(|| level as i64 * EXCEL_LEVEL_MARGIN_STEP_EMU)
+                });
                 let mar_r = paragraph_emu("marR");
                 let indent = paragraph_emu("indent");
                 let mut def_tab_sz: Option<i64> = None;
@@ -2899,6 +2906,28 @@ mod math_tests {
             Some(-228600),
             "indent parses (negative = hanging)"
         );
+    }
+
+    #[test]
+    fn shape_list_level_supplies_default_left_margin() {
+        let xml = format!(
+            r#"<xdr:txBody {NS}><a:lstStyle><a:lvl3pPr indent="0"/></a:lstStyle>
+              <a:p><a:r><a:t>Level one</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="1"/><a:r><a:t>Level two</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="2"/><a:r><a:t>Level three</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="8"/><a:r><a:t>Level nine</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="1" marL="0"/><a:r><a:t>Direct zero</a:t></a:r></a:p>
+              <a:p><a:pPr lvl="9"/><a:r><a:t>Invalid level</a:t></a:r></a:p>
+            </xdr:txBody>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let text = parse_tx_body(&doc.root_element(), &[]).expect("txBody parses");
+        let margins: Vec<_> = text.paragraphs.iter().map(|p| p.mar_l).collect();
+        assert_eq!(
+            margins,
+            [None, Some(457200), Some(914400), Some(3657600), Some(0), None]
+        );
+        assert_eq!(text.paragraphs[2].indent, Some(0));
     }
 
     /// CT_TextParagraphProperties carries explicit tab geometry to the shared
