@@ -1934,11 +1934,7 @@ fn broken_slide(index: usize, part: &str, detail: &str) -> Slide {
 /// Resolve the slide's `notesSlide` relationship, read the notes part, and
 /// return its plain text (paragraphs joined by '\n'). Returns `None` when
 /// the slide has no notes part or the part can't be read.
-fn load_notes_slide(
-    zip: &mut PptxZip,
-    slide_part: &str,
-    rels_xml: &str,
-) -> Option<String> {
+fn load_notes_slide(zip: &mut PptxZip, slide_part: &str, rels_xml: &str) -> Option<String> {
     let target = find_internal_rel_target_by_types(
         rels_xml,
         &[
