@@ -31,40 +31,111 @@
 //! `Requires`), and xlsx always took the Choice (never the Fallback), so an
 //! un-understood Choice with a renderable Fallback silently dropped content.
 
-use crate::bounded_xml::{MceScope, MCE_NS};
+use crate::bounded_xml::MCE_NS;
 use roxmltree::Node;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-/// Derive inherited Ignorable/ProcessContent state for a parsed DOM element.
+type NamespaceId = usize;
+
+#[derive(Default)]
+struct DomNamespaces<'a> {
+    by_storage: HashMap<(*const u8, usize), NamespaceId>,
+    by_uri: HashMap<&'a str, NamespaceId>,
+}
+
+impl<'a> DomNamespaces<'a> {
+    fn id(&mut self, uri: &'a str) -> NamespaceId {
+        // A DOM binding reuses the same string storage across elements. Resolve
+        // each storage location once, and unify aliases by URI value.
+        *self
+            .by_storage
+            .entry((uri.as_ptr(), uri.len()))
+            .or_insert_with(|| {
+                let next = self.by_uri.len();
+                *self.by_uri.entry(uri).or_insert(next)
+            })
+    }
+}
+
+/// MCE controls resolved against a DOM's namespace bindings. The names borrow
+/// from the parsed XML and the persistent scopes share one namespace registry.
+#[derive(Default)]
+pub struct DomMceScope<'a> {
+    parent: Option<Rc<Self>>,
+    namespaces: Rc<RefCell<DomNamespaces<'a>>>,
+    ignorable: HashSet<NamespaceId>,
+    process_content: HashMap<NamespaceId, HashSet<&'a str>>,
+}
+
+impl<'a> DomMceScope<'a> {
+    pub fn root() -> Rc<Self> {
+        Rc::new(Self::default())
+    }
+
+    pub fn is_ignorable(&self, namespace: &'a str) -> bool {
+        if self.parent.is_none() {
+            return false;
+        }
+        let id = self.namespaces.borrow_mut().id(namespace);
+        std::iter::successors(Some(self), |scope| scope.parent.as_deref())
+            .any(|scope| scope.ignorable.contains(&id))
+    }
+
+    pub fn processes_content(&self, namespace: &'a str, local_name: &str) -> bool {
+        if self.parent.is_none() {
+            return false;
+        }
+        let id = self.namespaces.borrow_mut().id(namespace);
+        std::iter::successors(Some(self), |scope| scope.parent.as_deref()).any(|scope| {
+            scope
+                .process_content
+                .get(&id)
+                .is_some_and(|names| names.contains(local_name) || names.contains("*"))
+        })
+    }
+}
+
 /// Resolve names at their declaration site (ECMA-376 Part 3 §§7.2–7.3, 9.2),
 /// so descendant prefix rebinding cannot change an inherited declaration.
-/// This is a scope adapter for DOM projections, not a full MCE validator;
-/// streaming validation and its resource budgets remain in `bounded_xml`.
-pub fn derive_scope(node: Node<'_, '_>, inherited: &Rc<MceScope>) -> Rc<MceScope> {
-    let ignorable: HashSet<String> = node
+/// Streaming validation and its resource budgets remain in `bounded_xml`.
+pub fn derive_scope<'a>(
+    node: Node<'a, '_>,
+    inherited: &Rc<DomMceScope<'a>>,
+) -> Rc<DomMceScope<'a>> {
+    let mut namespaces = inherited.namespaces.borrow_mut();
+    let ignorable: HashSet<_> = node
         .attribute((MCE_NS, "Ignorable"))
         .into_iter()
         .flat_map(str::split_whitespace)
         .filter_map(|prefix| node.lookup_namespace_uri(Some(prefix)))
-        .map(str::to_owned)
+        .map(|uri| namespaces.id(uri))
         .collect();
-    let process_content: HashSet<(String, String)> = node
+    let mut process_content: HashMap<_, HashSet<_>> = HashMap::new();
+    for name in node
         .attribute((MCE_NS, "ProcessContent"))
         .into_iter()
         .flat_map(str::split_whitespace)
-        .filter_map(|name| {
-            let (prefix, local) = name.split_once(':')?;
-            let namespace = node.lookup_namespace_uri(Some(prefix))?;
-            Some((namespace.to_owned(), local.to_owned()))
-        })
-        .collect();
-    let derived_bytes = ignorable.iter().map(String::len).sum::<usize>()
-        + process_content
-            .iter()
-            .map(|(namespace, local)| namespace.len() + local.len())
-            .sum::<usize>();
-    MceScope::derive(inherited, ignorable, process_content, derived_bytes)
+    {
+        if let Some((prefix, local)) = name.split_once(':') {
+            if let Some(namespace) = node.lookup_namespace_uri(Some(prefix)) {
+                process_content
+                    .entry(namespaces.id(namespace))
+                    .or_default()
+                    .insert(local);
+            }
+        }
+    }
+    if ignorable.is_empty() && process_content.is_empty() {
+        return Rc::clone(inherited);
+    }
+    Rc::new(DomMceScope {
+        parent: Some(Rc::clone(inherited)),
+        namespaces: inherited.namespaces.clone(),
+        ignorable,
+        process_content,
+    })
 }
 
 /// Namespace support result for one prefix named by `Choice/@Requires`.
@@ -196,7 +267,7 @@ mod tests {
             </root>"#
         );
         let doc = roxmltree::Document::parse(&xml).unwrap();
-        let root = derive_scope(doc.root_element(), &MceScope::root());
+        let root = derive_scope(doc.root_element(), &DomMceScope::root());
         let child = derive_scope(doc.root_element().first_element_child().unwrap(), &root);
         assert!(child.is_ignorable("urn:original"));
         assert!(child.is_ignorable("urn:rebound"));
@@ -204,6 +275,53 @@ mod tests {
         assert!(child.processes_content("urn:original", "other"));
         assert!(!child.processes_content("urn:rebound", "wrap"));
         assert!(!root.processes_content("urn:original", "other"));
+    }
+
+    #[test]
+    fn dom_scope_borrows_namespace_and_local_name_from_xml() {
+        let xml = format!(
+            r#"<root xmlns:mc="{MCE_NS}" xmlns:u="urn:example"
+                mc:Ignorable="u" mc:ProcessContent="u:item"/>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let node = doc.root_element();
+        let scope = derive_scope(node, &DomMceScope::root());
+        let namespaces = scope.namespaces.borrow();
+        let (&namespace, &id) = namespaces.by_uri.iter().next().unwrap();
+        let &local = scope.process_content[&id].iter().next().unwrap();
+        let declaration = node.attribute((MCE_NS, "ProcessContent")).unwrap();
+        assert!(std::ptr::eq(
+            namespace,
+            node.lookup_namespace_uri(Some("u")).unwrap()
+        ));
+        assert!(std::ptr::eq(local, &declaration[2..]));
+    }
+
+    #[test]
+    fn dom_scope_reuses_binding_ids_for_aliases_and_descendants() {
+        let xml = format!(
+            r#"<root xmlns:mc="{MCE_NS}" xmlns:u="urn:example"
+                mc:Ignorable="u" mc:ProcessContent="u:item">
+                <branch xmlns:alias="urn:example"><alias:item/><alias:item/></branch>
+            </root>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let root = doc.root_element();
+        let scope = derive_scope(root, &DomMceScope::root());
+        for item in root
+            .first_element_child()
+            .unwrap()
+            .children()
+            .filter(Node::is_element)
+        {
+            let name = item.tag_name();
+            let uri = name.namespace().unwrap();
+            assert!(scope.is_ignorable(uri));
+            assert!(scope.processes_content(uri, name.name()));
+        }
+        let namespaces = scope.namespaces.borrow();
+        assert_eq!(namespaces.by_uri.len(), 1);
+        assert_eq!(namespaces.by_storage.len(), 2);
     }
 
     // Fixtures bind prefixes to distinct URIs (mixing the Transitional-style and
