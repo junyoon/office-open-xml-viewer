@@ -1988,6 +1988,14 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                 other => other,
             }
         }
+
+        fn runs(self) -> Self {
+            match self {
+                Self::NotesParagraphs => Self::NotesRuns,
+                Self::RecoveredParagraphs => Self::RecoveredRuns,
+                other => other,
+            }
+        }
     }
 
     fn understands_math(ns: &str) -> bool {
@@ -2055,7 +2063,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         ) {
             projected
                 .filter(is_paragraph)
-                .flat_map(|paragraph| children(paragraph, projection))
+                .flat_map(|paragraph| children(paragraph, projection.runs()))
                 .any(matches_run)
         } else {
             projected.any(matches_run)
@@ -13553,6 +13561,24 @@ mod tests {
             );
             assert_eq!(read_notes_tree(&tree).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn speaker_notes_probe_paragraph_alternatives_at_run_level() {
+        let tree = r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>before</a:t></a:r></a:p>
+              <mc:AlternateContent>
+                <mc:Choice Requires="a14"><a:p><mc:AlternateContent>
+                  <mc:Choice Requires="a14">
+                    <a14:m><m:oMath><m:r><m:t>𝑥</m:t></m:r></m:oMath></a14:m>
+                  </mc:Choice>
+                  <mc:Fallback><a:r><a:t>nested fallback</a:t></a:r></mc:Fallback>
+                </mc:AlternateContent></a:p></mc:Choice>
+                <mc:Fallback><a:p><a:br/></a:p></mc:Fallback>
+              </mc:AlternateContent>
+              <a:p><a:r><a:t>after</a:t></a:r></a:p>
+            </p:txBody></p:sp>"#;
+        assert_eq!(read_notes_tree(tree).as_deref(), Some("before\n\n\nafter"));
     }
 
     #[test]
