@@ -1375,7 +1375,7 @@ fn text(
         size: font.size,
         color: Some(font.color.clone()),
         // One BIFF face serves every script of the run.
-        font_face: Some(font.name.clone()),
+        font_face: Some(font.name.as_str().into()),
         font_face_ea: Some(font.name.clone()),
         font_face_cs: None,
         font_face_sym: None,

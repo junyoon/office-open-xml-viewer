@@ -17,6 +17,7 @@ use ooxml_common::theme::ThemeFormatScheme;
 use ooxml_common::units::EMU_PER_PX_96DPI;
 use ooxml_common::xml_node::child;
 use std::collections::HashMap;
+use std::sync::Arc;
 // `Cursor` is only used to build in-memory archives in this module's tests; the
 // production archive type is `crate::XlsxZip`.
 #[cfg(test)]
@@ -1083,6 +1084,10 @@ pub(crate) fn parse_tx_body(
     let default_latin =
         |properties| child(child(properties, "defRPr")?, "latin")?.attribute("typeface");
     let list_levels = LIST_LEVEL_TAGS.map(|tag| list_style.and_then(|style| child(style, tag)));
+    // A single authored list name can feed every run in several paragraphs.
+    // Allocate it once for its level before expanding the runs.
+    let list_faces =
+        list_levels.map(|properties| properties.and_then(default_latin).map(Arc::<str>::from));
     let mut paragraphs: Vec<ShapeParagraph> = Vec::new();
     for c in tx_body.children().filter(|n| n.is_element()) {
         match c.tag_name().name() {
@@ -1099,9 +1104,10 @@ pub(crate) fn parse_tx_body(
                 // defPPr and inherits missing paragraph attributes from the
                 // corresponding list level.
                 let level_properties = list_levels.get(level).copied().flatten();
-                let paragraph_latin = paragraph_properties
-                    .and_then(default_latin)
-                    .or_else(|| level_properties.and_then(default_latin));
+                let paragraph_face = paragraph_properties.and_then(default_latin).map(Arc::from);
+                let inherited_face = paragraph_face
+                    .as_ref()
+                    .or_else(|| list_faces.get(level).and_then(Option::as_ref));
                 let paragraph_emu = |name| {
                     [paragraph_properties, level_properties]
                         .into_iter()
@@ -1190,7 +1196,7 @@ pub(crate) fn parse_tx_body(
                             let mut size: f64 = 0.0;
                             let mut spacing = None;
                             let mut color: Option<String> = None;
-                            let mut font_face: Option<String> = None;
+                            let mut font_face: Option<&str> = None;
                             // ECMA-376 §21.1.2.3.1 `<a:ea>` / `<a:cs>` typefaces.
                             // Parsed alongside `<a:latin>` so the renderer can
                             // floor the line box by a tabled East-Asian face
@@ -1221,8 +1227,7 @@ pub(crate) fn parse_tx_body(
                                                     color = parse_solid_fill(&rpc, theme_colors);
                                                 }
                                                 "latin" => {
-                                                    font_face =
-                                                        rpc.attribute("typeface").map(String::from);
+                                                    font_face = rpc.attribute("typeface");
                                                 }
                                                 "ea" => {
                                                     font_face_ea =
@@ -1257,7 +1262,8 @@ pub(crate) fn parse_tx_body(
                                     spacing,
                                     color,
                                     font_face: font_face
-                                        .or_else(|| paragraph_latin.map(str::to_owned)),
+                                        .map(Arc::from)
+                                        .or_else(|| inherited_face.cloned()),
                                     font_face_ea,
                                     font_face_cs,
                                     font_face_sym,
@@ -1365,7 +1371,7 @@ pub(crate) fn collect_shapes(
     transform: DrawingGroupTransform,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
-    theme_fonts: (Option<&str>, Option<&str>),
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
     rid_urls: &HashMap<String, String>,
     out: &mut Vec<ShapeInfo>,
     depth: DepthGuard,
@@ -1603,7 +1609,7 @@ pub(crate) fn collect_shapes(
                                     _ => None,
                                 };
                                 if let Some(face) = theme_face {
-                                    *font_face = Some(face.to_owned());
+                                    *font_face = Some(Arc::clone(face));
                                 }
                                 color
                             }
@@ -1804,7 +1810,7 @@ fn parse_shape_doc_anchors(
     doc: &roxmltree::Document<'_>,
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
-    theme_fonts: (Option<&str>, Option<&str>),
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
     rid_urls: &HashMap<String, String>,
 ) -> Vec<ShapeAnchor> {
     let mut anchors: Vec<ShapeAnchor> = Vec::new();
@@ -2082,7 +2088,7 @@ pub(crate) fn load_sheet_shape_groups(
     drawings: &[ParsedSheetDrawing<'_>],
     theme_colors: &[String],
     theme_format_scheme: &ThemeFormatScheme,
-    theme_fonts: (Option<&str>, Option<&str>),
+    theme_fonts: (Option<&Arc<str>>, Option<&Arc<str>>),
 ) -> Vec<ShapeAnchor> {
     let mut all: Vec<ShapeAnchor> = Vec::new();
     for drawing in drawings {
@@ -2906,6 +2912,64 @@ mod math_tests {
             Some(-228600),
             "indent parses (negative = hanging)"
         );
+    }
+
+    #[test]
+    fn shape_text_shares_inherited_latin_faces() {
+        let paragraph_face = "Paragraph".repeat(2048);
+        let list_face = "List".repeat(2048);
+        let theme_face = "Theme".repeat(2048);
+        let run = "<a:r><a:t>x</a:t></a:r>";
+        let explicit_theme_run =
+            "<a:r><a:rPr><a:latin typeface=\"+mn-lt\"/></a:rPr><a:t>x</a:t></a:r>";
+        let shape = format!(
+            r#"<xdr:oneCellAnchor>
+              <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+              <xdr:ext cx="914400" cy="914400"/>
+              <xdr:sp>
+                <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"/></xdr:spPr>
+                <xdr:style><a:fontRef idx="minor"/></xdr:style>
+                <xdr:txBody>
+                  <a:lstStyle><a:lvl2pPr><a:defRPr><a:latin typeface="{list_face}"/></a:defRPr></a:lvl2pPr></a:lstStyle>
+                  <a:p><a:pPr><a:defRPr><a:latin typeface="{paragraph_face}"/></a:defRPr></a:pPr>{run}{run}</a:p>
+                  <a:p><a:pPr lvl="1"/>{run}</a:p>
+                  <a:p><a:pPr lvl="1"/>{run}</a:p>
+                  <a:p>{run}{explicit_theme_run}</a:p>
+                </xdr:txBody>
+              </xdr:sp>
+            </xdr:oneCellAnchor>"#,
+        );
+        let xml = format!("<xdr:wsDr {NS}>{shape}{shape}</xdr:wsDr>");
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let shapes = parse_shape_doc_anchors(
+            &doc,
+            &[],
+            &ThemeFormatScheme::default(),
+            (None, Some(&Arc::from(theme_face.as_str()))),
+            &HashMap::new(),
+        );
+        let first = &shapes[0].shapes[0].text.as_ref().unwrap().paragraphs;
+        let second = &shapes[1].shapes[0].text.as_ref().unwrap().paragraphs;
+        fn latin_face(run: &ShapeTextRun) -> &str {
+            let ShapeTextRun::Text { font_face, .. } = run else {
+                panic!("expected a text run");
+            };
+            font_face.as_deref().unwrap()
+        }
+        let face_pairs = [
+            (&first[0].runs[0], &first[0].runs[1], paragraph_face.as_str()),
+            (&first[1].runs[0], &first[2].runs[0], list_face.as_str()),
+            (&first[3].runs[0], &first[3].runs[1], theme_face.as_str()),
+            (&first[3].runs[0], &second[3].runs[0], theme_face.as_str()),
+        ];
+        for (a, b, expected) in face_pairs {
+            let (a, b) = (latin_face(a), latin_face(b));
+            assert_eq!((a, b), (expected, expected));
+            assert!(
+                std::ptr::eq(a, b),
+                "expanded runs must share their inherited font bytes"
+            );
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 use ooxml_common::depth::parse_guarded;
@@ -408,7 +409,7 @@ struct WorkbookShared {
     theme_chart_images: Rc<ooxml_common::chart::ChartImageRelationships>,
     /// Workbook theme `(majorFont.latin, minorFont.latin)` Latin faces
     /// (§20.1.4.2). Chart-text fallback font (CH10).
-    theme_fonts: (Option<String>, Option<String>),
+    theme_fonts: (Option<Arc<str>>, Option<Arc<str>>),
     theme_japanese_fonts: (Option<String>, Option<String>),
     /// Lightweight style projections used while materializing sheets. Full
     /// workbook styles stay owned by the full-parse path instead of being
@@ -538,7 +539,7 @@ impl WorkbookShared {
         let theme_colors: Rc<[String]> = theme.colors.into();
         let theme_format_scheme = Rc::new(theme.format_scheme);
         let theme_format_scheme_present = theme.format_scheme_present;
-        let theme_fonts = theme.fonts;
+        let theme_fonts = (theme.fonts.0.map(Arc::from), theme.fonts.1.map(Arc::from));
         let theme_japanese_fonts = theme.japanese_fonts;
         let theme_chart_images = Rc::new(theme.chart_images);
         let ((default_font, normal_font_size), normal_font_color, chart_number_formats, styles) =
@@ -954,7 +955,7 @@ fn finalize_projected_sheet_reusing(
                     drawings,
                     theme_colors,
                     shared.theme_format_scheme.as_ref(),
-                    theme_fonts,
+                    (shared.theme_fonts.0.as_ref(), shared.theme_fonts.1.as_ref()),
                 ));
             }
         });

@@ -1437,7 +1437,7 @@ fn push_text_run(runs: &mut Vec<xlsx_model::ShapeTextRun>, text: &str, font: &xl
         size: font.size,
         spacing: None,
         color: font.color.as_ref().map(|c| format!("#{c}")),
-        font_face: font.name.clone(),
+        font_face: font.name.as_deref().map(Into::into),
         font_face_ea: None,
         font_face_cs: None,
         font_face_sym: None,
