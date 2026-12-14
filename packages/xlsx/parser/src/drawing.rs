@@ -1082,14 +1082,7 @@ pub(crate) fn parse_tx_body(
     let list_style = child(*tx_body, "lstStyle");
     let default_latin =
         |properties| child(child(properties, "defRPr")?, "latin")?.attribute("typeface");
-    let list_default_latin = list_style
-        .and_then(|style| child(style, "defPPr"))
-        .and_then(default_latin);
-    let level_latin = LIST_LEVEL_TAGS.map(|tag| {
-        list_style
-            .and_then(|style| child(style, tag))
-            .and_then(default_latin)
-    });
+    let list_levels = LIST_LEVEL_TAGS.map(|tag| list_style.and_then(|style| child(style, tag)));
     let mut paragraphs: Vec<ShapeParagraph> = Vec::new();
     for c in tx_body.children().filter(|n| n.is_element()) {
         match c.tag_name().name() {
@@ -1102,15 +1095,26 @@ pub(crate) fn parse_tx_body(
                     .and_then(|properties| properties.attribute("lvl"))
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .unwrap_or(0);
+                // MS-OI29500 §2.1.1383 and §2.1.1388: Office ignores
+                // defPPr and inherits missing paragraph attributes from the
+                // corresponding list level.
+                let level_properties = list_levels.get(level).copied().flatten();
                 let paragraph_latin = paragraph_properties
                     .and_then(default_latin)
-                    .or_else(|| level_latin.get(level).copied().flatten())
-                    .or(list_default_latin);
+                    .or_else(|| level_properties.and_then(default_latin));
+                let paragraph_emu = |name| {
+                    [paragraph_properties, level_properties]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|p| p.attribute(name)?.trim().parse::<i64>().ok())
+                };
                 let mut align = String::from("l");
                 let mut rtl = false;
-                let mut mar_l: Option<i64> = None;
-                let mut mar_r: Option<i64> = None;
-                let mut indent: Option<i64> = None;
+                // Some Excel shapes add an implicit level offset with no
+                // authored margin. Its default is not established here.
+                let mar_l = paragraph_emu("marL");
+                let mar_r = paragraph_emu("marR");
+                let indent = paragraph_emu("indent");
                 let mut def_tab_sz: Option<i64> = None;
                 let mut tab_stops: Vec<ShapeTabStop> = Vec::new();
                 let mut space_line: Option<SpaceLine> = None;
@@ -1129,12 +1133,6 @@ pub(crate) fn parse_tx_body(
                                 .attribute("rtl")
                                 .map(|v| v == "1" || v == "true")
                                 .unwrap_or(false);
-                            // ECMA-376 §21.1.2.2.7 (`CT_TextParagraphProperties`)
-                            // direct indent attributes (EMU). `indent` may be
-                            // negative (hanging). Paragraph geometry uses direct properties.
-                            mar_l = pc.attribute("marL").and_then(|v| v.parse().ok());
-                            mar_r = pc.attribute("marR").and_then(|v| v.parse().ok());
-                            indent = pc.attribute("indent").and_then(|v| v.parse().ok());
                             def_tab_sz = pc.attribute("defTabSz").and_then(|v| v.parse().ok());
                             tab_stops = pc
                                 .children()

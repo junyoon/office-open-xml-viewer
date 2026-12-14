@@ -7084,7 +7084,8 @@ mod workbook_theme_tests {
                             <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
                             <xdr:style><a:fontRef idx="minor"><a:schemeClr val="tx1"/></a:fontRef></xdr:style>
                             <xdr:txBody><a:bodyPr wrap="square" vertOverflow="clip"/><a:lstStyle>
-                                <a:lvl2pPr><a:defRPr><a:latin typeface="List Face"/></a:defRPr></a:lvl2pPr>
+                                <a:defPPr><a:defRPr><a:latin typeface="Ignored Face"/></a:defRPr></a:defPPr>
+                                <a:lvl2pPr marL="457200" marR="91440" indent="12700"><a:defRPr><a:latin typeface="List Face"/></a:defRPr></a:lvl2pPr>
                             </a:lstStyle><a:p>
                                 <a:r><a:rPr b="1" sz="1100"/><a:t>Project</a:t></a:r>
                                 <a:r><a:t> Updates</a:t></a:r>
@@ -7095,7 +7096,7 @@ mod workbook_theme_tests {
                                 <a:r><a:rPr sz="1100"/><a:t>Paragraph theme face</a:t></a:r>
                                 <a:r><a:rPr><a:latin typeface="Explicit Face"/></a:rPr><a:t>Direct face</a:t></a:r>
                             </a:p><a:p>
-                                <a:pPr lvl="1"><a:defRPr sz="1100"/></a:pPr>
+                                <a:pPr lvl="1" indent="0"><a:defRPr sz="1100"/></a:pPr>
                                 <a:r><a:t>List level face</a:t></a:r>
                             </a:p></xdr:txBody>
                         </xdr:sp>
@@ -7135,6 +7136,11 @@ mod workbook_theme_tests {
         assert_eq!(body["paragraphs"][1]["runs"][0]["fontFace"], "Theme Major");
         assert_eq!(body["paragraphs"][1]["runs"][1]["fontFace"], "Explicit Face");
         assert_eq!(body["paragraphs"][2]["runs"][0]["fontFace"], "List Face");
+        assert_eq!(body["paragraphs"][1]["marL"], 457200);
+        assert_eq!(body["paragraphs"][1]["marR"], 91440);
+        assert_eq!(body["paragraphs"][1]["indent"], 12700);
+        assert_eq!(body["paragraphs"][2]["marL"], 457200);
+        assert_eq!(body["paragraphs"][2]["indent"], 0);
     }
 
     #[test]
