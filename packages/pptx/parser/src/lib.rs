@@ -1950,12 +1950,12 @@ fn load_notes_slide(zip: &mut PptxZip, slide_part: &str, rels_xml: &str) -> Opti
 /// Only the body placeholder contains speaker notes. Other shapes on the
 /// printed notes page can contain slide numbers, headers or arbitrary text.
 fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
-    use ooxml_common::bounded_xml::{MceScope, MCE_NS};
-    use ooxml_common::mce::{derive_scope, select_alternate_content};
+    use ooxml_common::bounded_xml::MCE_NS;
+    use ooxml_common::mce::{derive_scope, select_alternate_content, DomMceScope};
     use ooxml_common::ns::{is_a_ns, is_m_ns};
     use std::rc::Rc;
 
-    type ScopedNode<'a, 'input> = (roxmltree::Node<'a, 'input>, Rc<MceScope>);
+    type ScopedNode<'a, 'input> = (roxmltree::Node<'a, 'input>, Rc<DomMceScope<'a>>);
 
     fn understands(ns: &str) -> bool {
         // Notes project plain text. Renderer-only extensions such as a14
@@ -1968,6 +1968,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
     #[derive(Clone, Copy)]
     enum Projection {
         Core,
+        NotesParagraphs,
         NotesRuns,
         Math,
     }
@@ -2020,16 +2021,41 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         text
     }
 
-    fn select_notes_run_branch<'a, 'input>(
+    fn is_paragraph((node, _): &ScopedNode<'_, '_>) -> bool {
+        node.has_tag_name("p") && is_a_ns(node.tag_name().namespace())
+    }
+
+    fn branch_has_run<'a, 'input>(
+        branch: ScopedNode<'a, 'input>,
+        level: Projection,
+        projection: Projection,
+        matches_run: impl FnMut(ScopedNode<'a, 'input>) -> bool,
+    ) -> bool {
+        let mut projected = children(branch, projection);
+        if matches!(level, Projection::NotesParagraphs) {
+            projected
+                .filter(is_paragraph)
+                .flat_map(|paragraph| children(paragraph, projection))
+                .any(matches_run)
+        } else {
+            projected.any(matches_run)
+        }
+    }
+
+    fn select_notes_branch<'a, 'input>(
         node: roxmltree::Node<'a, 'input>,
-        scope: &Rc<MceScope>,
+        scope: &Rc<DomMceScope<'a>>,
+        level: Projection,
     ) -> Option<roxmltree::Node<'a, 'input>> {
         let plain = select_alternate_content(node, &understands);
         if plain.is_some_and(|branch| {
             branch.has_tag_name((MCE_NS, "Choice"))
-                || children((branch, derive_scope(branch, scope)), Projection::Core)
-                    .filter_map(drawing_run_text)
-                    .any(|text| !text.trim().is_empty())
+                || branch_has_run(
+                    (branch, derive_scope(branch, scope)),
+                    level,
+                    Projection::Core,
+                    |run| drawing_run_text(run).is_some_and(|text| !text.trim().is_empty()),
+                )
         }) {
             return plain;
         }
@@ -2039,8 +2065,12 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         select_alternate_content(node, &understands_math)
             .filter(|branch| {
                 branch.has_tag_name((MCE_NS, "Choice"))
-                    && children((*branch, derive_scope(*branch, scope)), Projection::Math)
-                        .any(|run| !equation_text(run).trim().is_empty())
+                    && branch_has_run(
+                        (*branch, derive_scope(*branch, scope)),
+                        level,
+                        Projection::Math,
+                        |run| !equation_text(run).trim().is_empty(),
+                    )
             })
             .or(plain)
     }
@@ -2065,7 +2095,9 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             if node.has_tag_name((MCE_NS, "AlternateContent")) {
                 let branch = match projection {
                     Projection::Core => select_alternate_content(node, &understands),
-                    Projection::NotesRuns => select_notes_run_branch(node, &scope),
+                    Projection::NotesParagraphs | Projection::NotesRuns => {
+                        select_notes_branch(node, &scope, projection)
+                    }
                     Projection::Math => select_alternate_content(node, &understands_math),
                 };
                 if let Some(branch) = branch {
@@ -2076,7 +2108,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             let tag = node.tag_name();
             if let Some(ns) = tag.namespace() {
                 let understood = match projection {
-                    Projection::Core => understands(ns),
+                    Projection::Core | Projection::NotesParagraphs => understands(ns),
                     Projection::NotesRuns => understands(ns) || is_equation(node),
                     Projection::Math => understands_math(ns),
                 };
@@ -2099,26 +2131,41 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             .find(|(n, _)| n.has_tag_name(name) && is_p_ns(n.tag_name().namespace()))
     }
 
+    fn body_shape<'a, 'input>(tree: ScopedNode<'a, 'input>) -> Option<ScopedNode<'a, 'input>> {
+        let mut pending = vec![children(tree, Projection::Core)];
+        while let Some(siblings) = pending.last_mut() {
+            let Some((node, scope)) = siblings.next() else {
+                pending.pop();
+                continue;
+            };
+            if !is_p_ns(node.tag_name().namespace()) {
+                continue;
+            }
+            match node.tag_name().name() {
+                "grpSp" => pending.push(children((node, scope), Projection::Core)),
+                "sp" if p_child((node, scope.clone()), "nvSpPr")
+                    .and_then(|nv| p_child(nv, "nvPr"))
+                    .and_then(|props| p_child(props, "ph"))
+                    .and_then(|(ph, _)| ph.attribute("type"))
+                    == Some("body") =>
+                {
+                    return Some((node, scope));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     if !root.has_tag_name("notes") || !is_p_ns(root.tag_name().namespace()) {
         return None;
     }
-    let root = (root, derive_scope(root, &MceScope::root()));
+    let root = (root, derive_scope(root, &DomMceScope::root()));
     let tree = p_child(p_child(root, "cSld")?, "spTree")?;
-    let shape = children(tree, Projection::Core).find(|(n, scope)| {
-        n.has_tag_name("sp")
-            && is_p_ns(n.tag_name().namespace())
-            && p_child((*n, scope.clone()), "nvSpPr")
-                .and_then(|nv| p_child(nv, "nvPr"))
-                .and_then(|props| p_child(props, "ph"))
-                .and_then(|(ph, _)| ph.attribute("type"))
-                == Some("body")
-    })?;
-    let body = p_child(shape, "txBody")?;
-    let drawing = |(n, _): &ScopedNode<'_, '_>| is_a_ns(n.tag_name().namespace());
+    let body = p_child(body_shape(tree)?, "txBody")?;
     let mut buf = String::new();
-    for (i, paragraph) in children(body, Projection::Core)
-        .filter(drawing)
-        .filter(|(n, _)| n.has_tag_name("p"))
+    for (i, paragraph) in children(body, Projection::NotesParagraphs)
+        .filter(is_paragraph)
         .enumerate()
     {
         if i > 0 {
@@ -13390,6 +13437,54 @@ mod tests {
           </p:sp></p:spTree></p:cSld></p:notes>"#
         );
         speaker_notes(parse_preflighted_pptx_xml(&xml).unwrap().root_element())
+    }
+
+    fn read_notes_tree(tree: &str) -> Option<String> {
+        let xml = format!(
+            r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main"
+                xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+                <p:cSld><p:spTree>{tree}</p:spTree></p:cSld></p:notes>"#
+        );
+        speaker_notes(parse_preflighted_pptx_xml(&xml).unwrap().root_element())
+    }
+
+    #[test]
+    fn speaker_notes_find_the_first_body_in_group_order() {
+        let tree = r#"<p:grpSp><p:grpSp>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>42</a:t></a:r></a:p></p:txBody></p:sp>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>grouped notes</a:t></a:r></a:p></p:txBody></p:sp>
+          </p:grpSp></p:grpSp>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>later notes</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        assert_eq!(read_notes_tree(tree).as_deref(), Some("grouped notes"));
+    }
+
+    #[test]
+    fn speaker_notes_recover_equations_at_paragraph_level() {
+        for (fallback, expected) in [
+            ("", "𝑥+1"),
+            ("<mc:Fallback><a:p/></mc:Fallback>", "𝑥+1"),
+            (
+                "<mc:Fallback><a:p><a:r><a:t>equation</a:t></a:r></a:p></mc:Fallback>",
+                "equation",
+            ),
+        ] {
+            let tree = format!(
+                r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+                <p:txBody><mc:AlternateContent>
+                  <mc:Choice Requires="a14"><a:p>
+                    <a14:m><m:oMath><m:r><m:t>𝑥+1</m:t></m:r></m:oMath></a14:m>
+                  </a:p></mc:Choice>
+                  {fallback}
+                </mc:AlternateContent></p:txBody></p:sp>"#
+            );
+            assert_eq!(read_notes_tree(&tree).as_deref(), Some(expected));
+        }
     }
 
     #[test]

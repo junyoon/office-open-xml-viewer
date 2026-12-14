@@ -1915,7 +1915,7 @@ fn inline_math_preview_text(fallback: roxmltree::Node<'_, '_>) -> String {
         .skip(1)
         .filter(|n| n.is_element())
         .collect();
-    let mut inherited = ooxml_common::bounded_xml::MceScope::root();
+    let mut inherited = ooxml_common::mce::DomMceScope::root();
     for ancestor in ancestors.into_iter().rev() {
         inherited = ooxml_common::mce::derive_scope(ancestor, &inherited);
     }
