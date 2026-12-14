@@ -2054,6 +2054,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         branch: ScopedNode<'a, 'input>,
         level: Projection,
         projection: Projection,
+        mut visit_paragraph: impl FnMut(),
         matches_run: impl FnMut(ScopedNode<'a, 'input>) -> bool,
     ) -> bool {
         let mut projected = children(branch, projection);
@@ -2063,6 +2064,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         ) {
             projected
                 .filter(is_paragraph)
+                .inspect(|_| visit_paragraph())
                 .flat_map(|paragraph| children(paragraph, projection.runs()))
                 .any(matches_run)
         } else {
@@ -2086,6 +2088,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         scope: &Rc<DomMceScope<'a>>,
         level: Projection,
     ) -> PlainContent {
+        let mut paragraphs = 0;
         let mut has_break = false;
         let has_text = branch_has_run(
             ScopedNode {
@@ -2095,6 +2098,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
             },
             level,
             Projection::Core,
+            || paragraphs += 1,
             |run| {
                 has_break |= is_break(&run);
                 drawing_run_text(run).is_some_and(|text| !text.trim().is_empty())
@@ -2102,7 +2106,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
         );
         if has_text {
             PlainContent::Text
-        } else if has_break {
+        } else if has_break || paragraphs > 1 {
             PlainContent::Break
         } else {
             PlainContent::Empty
@@ -2140,6 +2144,7 @@ fn speaker_notes(root: roxmltree::Node<'_, '_>) -> Option<String> {
                         },
                         level,
                         level.recovered(),
+                        || {},
                         |run| {
                             if content == PlainContent::Empty
                                 && drawing_run_text(run.clone())
@@ -13600,6 +13605,24 @@ mod tests {
             );
             assert_eq!(read_notes_tree(&tree).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn speaker_notes_keep_outer_blank_paragraph_boundaries() {
+        let tree = r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+            <p:txBody><a:p><a:r><a:t>before</a:t></a:r></a:p>
+              <mc:AlternateContent>
+                <mc:Choice Requires="a14"><a:p><mc:AlternateContent>
+                  <mc:Choice Requires="a14">
+                    <a14:m><m:oMath><m:r><m:t>𝑥</m:t></m:r></m:oMath></a14:m>
+                  </mc:Choice>
+                  <mc:Fallback><a:r><a:t>nested fallback</a:t></a:r></mc:Fallback>
+                </mc:AlternateContent></a:p></mc:Choice>
+                <mc:Fallback><a:p/><a:p/></mc:Fallback>
+              </mc:AlternateContent>
+              <a:p><a:r><a:t>after</a:t></a:r></a:p>
+            </p:txBody></p:sp>"#;
+        assert_eq!(read_notes_tree(tree).as_deref(), Some("before\n\n\nafter"));
     }
 
     #[test]
